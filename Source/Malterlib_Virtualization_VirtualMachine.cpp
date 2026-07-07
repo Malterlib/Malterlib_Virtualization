@@ -8,6 +8,7 @@ namespace NMib::NVirtualization
 #ifdef DPlatformFamily_macOS
 	bool fg_IsVirtualizationAvailable_MacOS();
 	NConcurrency::TCActor<CVirtualMachineActor> fg_CreateVirtualMachine_MacOS(CVirtualMachineConfig &&_Config);
+	NConcurrency::TCFuture<void> fg_CreateMacOSVMImage_MacOS(CMacOSVMImageCreateParams _Params, NFunction::TCFunction<void (fp64 _Progress)> _fOnProgress);
 #endif
 
 	namespace
@@ -57,5 +58,21 @@ namespace NMib::NVirtualization
 
 		DMibError("No virtualization backend available on this host");
 		return nullptr;
+	}
+
+	// Keep the IPSW file in place until installation finishes. The installation queue calls _fOnProgress serially with the fraction completed.
+	// The callback runs outside the caller's actor and must not throw. An abort can reach the caller while a callback is still running.
+	// If installation fails or is cancelled, cleanup tries to remove the recorded files. It ignores files that are already gone.
+	// Cleanup also tries to remove the bundle directory if the initial check found no directory.
+	// If an immediate start fails to lock auxiliary storage, retry after the installer releases the lock.
+	NConcurrency::TCFuture<void> fg_CreateMacOSVMImage(CMacOSVMImageCreateParams _Params, NFunction::TCFunction<void (fp64 _Progress)> _fOnProgress)
+	{
+#ifdef DPlatformFamily_macOS
+		return fg_CreateMacOSVMImage_MacOS(fg_Move(_Params), fg_Move(_fOnProgress));
+#else
+		NConcurrency::TCPromiseFuturePair<void> Promise;
+		Promise.m_Promise.f_SetException(DMibErrorInstance("Creating macOS VM images is only supported on macOS").f_ExceptionPointer());
+		return fg_Move(Promise.m_Future);
+#endif
 	}
 }

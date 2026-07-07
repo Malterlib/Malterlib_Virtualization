@@ -3,16 +3,31 @@
 
 #include "../Malterlib_Virtualization_VirtualMachine.h"
 
+#include <Mib/File/File>
 #include <Mib/Concurrency/LogError>
+#include <Mib/Concurrency/AsyncDestroy>
 
 #import <Foundation/Foundation.h>
 #import <Virtualization/Virtualization.h>
 
-// Callers of fg_CreateVirtualMachine check for macOS 12
+// Callers of fg_CreateVirtualMachine check for macOS 12, and image creation checks it itself
 #pragma clang diagnostic ignored "-Wunguarded-availability-new"
 
 // The SDK declares macOS guest types only when targeting Apple silicon.
 #if defined(__arm64__)
+
+// Only the installation queue accesses these fields.
+@interface MalterlibVirtualMachineInstallation : NSObject
+{
+@public
+	VZVirtualMachine *m_pVirtualMachine;
+	VZMacOSInstaller *m_pInstaller;
+	bool m_bInstalled;
+}
+@end
+
+@implementation MalterlibVirtualMachineInstallation
+@end
 
 namespace NMib::NVirtualization
 {
@@ -38,6 +53,109 @@ namespace NMib::NVirtualization
 		NSURL *fg_ToFileURL(NStr::CStr const &_Path)
 		{
 			return [NSURL fileURLWithPath: fg_ToNSString(_Path)];
+		}
+
+		// Create the file exclusively. A nonzero _Size sets its final length. With null _pContents the file reads as zeros and can be
+		// sparse. On failure, try to remove any file created here and return the error. An empty string means success.
+		NStr::CStr fg_CreateNewFile(NStr::CStr const &_Path, NSData *_pContents, uint64 _Size)
+		{
+			// The bundle contains the guest's disk and identity. Restrict access to the owner.
+			int File = open(_Path.f_GetStr(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+			if (File < 0)
+				return "Failed to create {}: {}"_f << _Path << strerror(errno);
+
+			int Error = 0;
+			uint8 const *pData = (uint8 const *)_pContents.bytes;
+			umint nRemaining = _pContents.length;
+			while (nRemaining && !Error)
+			{
+				ssize_t nWritten = write(File, pData, nRemaining);
+				if (nWritten < 0)
+				{
+					if (errno != EINTR)
+						Error = errno;
+
+					continue;
+				}
+
+				pData += nWritten;
+				nRemaining -= umint(nWritten);
+			}
+
+			if (!Error && _Size && ftruncate(File, off_t(_Size)) != 0)
+				Error = errno;
+
+			if (close(File) != 0 && !Error)
+				Error = errno;
+
+			if (!Error)
+				return {};
+
+			if (unlink(_Path.f_GetStr()) != 0)
+				DMibLogWithCategory(Malterlib/Virtualization, Error, "Failed to remove partially written {}: {}", _Path, strerror(errno));
+
+			return "Failed to write {}: {}"_f << _Path << strerror(Error);
+		}
+
+		struct CCreatedBundleFiles
+		{
+			void f_Remove() const;
+
+			TCVector<NStr::CStr> m_Files;
+			NStr::CStr m_Directory; // Cleanup only removes the directory if the initial check found no directory.
+		};
+
+		void CCreatedBundleFiles::f_Remove() const
+		{
+			for (auto &File : m_Files)
+			{
+				if (unlink(File.f_GetStr()) != 0 && errno != ENOENT)
+					DMibLogWithCategory(Malterlib/Virtualization, Error, "Failed to remove {} from the incomplete bundle: {}", File, strerror(errno));
+			}
+
+			if (!m_Directory.f_IsEmpty() && rmdir(m_Directory.f_GetStr()) != 0)
+				DMibLogWithCategory(Malterlib/Virtualization, Error, "Failed to remove the incomplete bundle directory {}: {}", m_Directory, strerror(errno));
+		}
+
+		// The result owns cleanup until f_Release so cleanup still runs if an aborted caller never receives the result.
+		struct CIncompleteBundle
+		{
+			CIncompleteBundle() = default;
+			CIncompleteBundle(CIncompleteBundle &&_Other);
+			~CIncompleteBundle();
+
+			CIncompleteBundle &operator = (CIncompleteBundle &&_Other);
+			CCreatedBundleFiles f_Release();
+
+			CCreatedBundleFiles m_Created;
+		};
+
+		CIncompleteBundle::CIncompleteBundle(CIncompleteBundle &&_Other)
+			: m_Created(_Other.f_Release())
+		{
+		}
+
+		CIncompleteBundle::~CIncompleteBundle()
+		{
+			m_Created.f_Remove();
+		}
+
+		CIncompleteBundle &CIncompleteBundle::operator = (CIncompleteBundle &&_Other)
+		{
+			if (this != &_Other)
+			{
+				m_Created.f_Remove();
+				m_Created = _Other.f_Release();
+			}
+
+			return *this;
+		}
+
+		CCreatedBundleFiles CIncompleteBundle::f_Release()
+		{
+			CCreatedBundleFiles Created = fg_Move(m_Created);
+			m_Created = {};
+			return Created;
 		}
 
 		NSError *fg_CreateError(NStr::CStr const &_Description)
@@ -124,10 +242,14 @@ namespace NMib::NVirtualization
 			if (!fg_CheckConvertible(_Config.m_BundleDirectory, "Bundle directory", o_pError))
 				return nullptr;
 
-			CStr HardwareModelPath = _Config.m_BundleDirectory / "HardwareModel";
-			CStr MachineIdentifierPath = _Config.m_BundleDirectory / "MachineIdentifier";
-			CStr AuxiliaryStoragePath = _Config.m_BundleDirectory / "AuxiliaryStorage";
-			CStr DiskPath = _Config.m_BundleDirectory / "Disk.img";
+			// Match image creation by resolving .. lexically. A POSIX lookup that follows a symlink first can resolve to a different bundle.
+			CStr BundleDirectory = NFile::CFile::fs_GetExpandedPath(_Config.m_BundleDirectory);
+
+			CStr HardwareModelPath = BundleDirectory / "HardwareModel";
+			CStr MachineIdentifierPath = BundleDirectory / "MachineIdentifier";
+			CStr AuxiliaryStoragePath = BundleDirectory / "AuxiliaryStorage";
+			CStr DiskPath = BundleDirectory / "Disk.img";
+			CStr ResourceMinimumsPath = BundleDirectory / "ResourceMinimums";
 
 			constexpr uint64 c_BytesPerMB = 1024ull * 1024ull;
 			uint64 MemoryMB = _Config.m_MemoryMB ? _Config.m_MemoryMB : 4096;
@@ -139,10 +261,41 @@ namespace NMib::NVirtualization
 				return nullptr;
 			}
 
+			uint64 nCPUs = _Config.m_CPUCount ? _Config.m_CPUCount : 4;
+			uint64 MemorySize = MemoryMB * c_BytesPerMB;
+
+			if ([[NSFileManager defaultManager] fileExistsAtPath: fg_ToNSString(ResourceMinimumsPath)])
+			{
+				NSData *pResourceMinimumsData = fg_ReadBundleFile(ResourceMinimumsPath, o_pError);
+				if (!pResourceMinimumsData)
+					return nullptr;
+
+				NSDictionary *pResourceMinimums = [NSPropertyListSerialization propertyListWithData: pResourceMinimumsData options: NSPropertyListImmutable format: nullptr error: nullptr];
+				NSNumber *pMinimumCPUCount = nullptr;
+				NSNumber *pMinimumMemorySize = nullptr;
+				if ([pResourceMinimums isKindOfClass: [NSDictionary class]])
+				{
+					pMinimumCPUCount = pResourceMinimums[@"MinimumCPUCount"];
+					pMinimumMemorySize = pResourceMinimums[@"MinimumMemorySize"];
+				}
+
+				if (![pMinimumCPUCount isKindOfClass: [NSNumber class]] || ![pMinimumMemorySize isKindOfClass: [NSNumber class]])
+				{
+					if (o_pError)
+						*o_pError = fg_CreateError("{} contains invalid CPU or memory requirements"_f << ResourceMinimumsPath);
+
+					return nullptr;
+				}
+
+				// The restore image's resource minimums still apply when starting the installed guest.
+				nCPUs = fg_Max(nCPUs, uint64(pMinimumCPUCount.unsignedLongLongValue));
+				MemorySize = fg_Max(MemorySize, uint64(pMinimumMemorySize.unsignedLongLongValue));
+			}
+
 			VZVirtualMachineConfiguration *pConfiguration = [[VZVirtualMachineConfiguration alloc] init];
 
-			pConfiguration.CPUCount = _Config.m_CPUCount ? _Config.m_CPUCount : 4;
-			pConfiguration.memorySize = MemoryMB * c_BytesPerMB;
+			pConfiguration.CPUCount = nCPUs;
+			pConfiguration.memorySize = MemorySize;
 
 			{
 				NSData *pHardwareModelData = fg_ReadBundleFile(HardwareModelPath, o_pError);
@@ -731,6 +884,420 @@ namespace NMib::NVirtualization
 	{
 		return NConcurrency::fg_ConstructActor<CVirtualMachineActor_MacOS>(fg_Move(_Config));
 	}
+
+	NConcurrency::TCFuture<void> fg_CreateMacOSVMImage_MacOS(CMacOSVMImageCreateParams _Params, NFunction::TCFunction<void (fp64 _Progress)> _fOnProgress)
+	{
+		if (!fg_IsVirtualizationAvailable_MacOS())
+			co_return DMibErrorInstance("Virtualization is not available on this host");
+
+		if (_Params.m_BundleDirectory.f_IsEmpty())
+			co_return DMibErrorInstance("Specify a bundle directory for the image");
+
+		if (_Params.m_RestoreImagePath.f_IsEmpty())
+			co_return DMibErrorInstance("Specify a macOS restore image");
+
+		CStr ConvertError = fg_CheckConvertible(_Params.m_BundleDirectory, "Bundle directory");
+		if (ConvertError.f_IsEmpty())
+			ConvertError = fg_CheckConvertible(_Params.m_RestoreImagePath, "Restore image path");
+		if (!ConvertError.f_IsEmpty())
+			co_return DMibErrorInstance(ConvertError);
+
+		constexpr uint64 c_BytesPerMB = 1024ull * 1024ull;
+		constexpr uint64 c_BytesPerGB = 1024ull * c_BytesPerMB;
+
+		uint64 MemoryMB = _Params.m_MemoryMB ? _Params.m_MemoryMB : 8192;
+		if (MemoryMB > TCLimitsInt<uint64>::mc_Max / c_BytesPerMB)
+			co_return DMibErrorInstance("The requested memory size of {} MiB is too large"_f << MemoryMB);
+
+		uint64 DiskSizeGB = _Params.m_DiskSizeGB ? _Params.m_DiskSizeGB : 64;
+		if (DiskSizeGB > uint64(TCLimitsInt<off_t>::mc_Max) / c_BytesPerGB)
+			co_return DMibErrorInstance("The requested disk size of {} GiB is too large"_f << DiskSizeGB);
+
+		__block VZMacOSRestoreImage *pRestoreImage = nullptr;
+		{
+			NConcurrency::TCPromiseFuturePair<void> LoadPromise;
+
+			TCBlockCapture<TCPromise<void>> Promise(LoadPromise.m_Promise);
+
+			// The caller may run on a thread without an autorelease pool.
+			@autoreleasepool
+			{
+				[
+					VZMacOSRestoreImage
+					loadFileURL: fg_ToFileURL(_Params.m_RestoreImagePath)
+					completionHandler: ^(VZMacOSRestoreImage *_pImage, NSError *_pLoadError)
+					{
+						fg_SystemThreadInit();
+						pRestoreImage = _pImage;
+
+						if (_pLoadError)
+						{
+							Promise.m_Value.f_SetException
+								(
+									DMibErrorInstance("Failed to load restore image: {}"_f << fg_FromNSString([_pLoadError localizedDescription])).f_ExceptionPointer()
+								)
+							;
+						}
+						else
+							Promise.m_Value.f_SetResult();
+					}
+				];
+			}
+
+			co_await fg_Move(LoadPromise.m_Future);
+		}
+
+		VZMacOSConfigurationRequirements *pRequirements = pRestoreImage.mostFeaturefulSupportedConfiguration;
+		if (!pRequirements || !pRequirements.hardwareModel.supported)
+			co_return DMibErrorInstance("The restore image is not supported for guests on this host");
+
+		uint32 nCPUs = fg_Max(_Params.m_CPUCount ? _Params.m_CPUCount : 4u, uint32(pRequirements.minimumSupportedCPUCount));
+		uint64 MemorySize = fg_Max(MemoryMB * c_BytesPerMB, uint64(pRequirements.minimumSupportedMemorySize));
+		uint64 DiskSize = DiskSizeGB * c_BytesPerGB;
+
+		struct CBundleResult
+		{
+			VZVirtualMachineConfiguration *m_pConfiguration = nullptr;
+			NSData *m_pHardwareModelData = nullptr;
+			NStr::CStr m_HardwareModelPath;
+			NStr::CStr m_Error;
+			CIncompleteBundle m_Incomplete;
+		};
+
+		CBundleResult BundleResult;
+		{
+			auto BlockingActorCheckout = fg_BlockingActor();
+
+			BundleResult = co_await
+				(
+					g_Dispatch(BlockingActorCheckout) / [RequestedBundleDirectory = _Params.m_BundleDirectory, pRequirements, nCPUs, MemorySize, DiskSize]() -> CBundleResult
+					{
+						// Resolve .. before following symlinks so POSIX and Foundation use the same directory. The dispatch propagates a
+						// failure to obtain the current directory for a relative path.
+						CStr BundleDirectory = NFile::CFile::fs_GetExpandedPath(RequestedBundleDirectory);
+
+						// Blocking actor threads have no autorelease pool.
+						@autoreleasepool
+						{
+							CStr HardwareModelPath = BundleDirectory / "HardwareModel";
+							CStr MachineIdentifierPath = BundleDirectory / "MachineIdentifier";
+							CStr AuxiliaryStoragePath = BundleDirectory / "AuxiliaryStorage";
+							CStr DiskPath = BundleDirectory / "Disk.img";
+							CStr ResourceMinimumsPath = BundleDirectory / "ResourceMinimums";
+
+							bool bHasHardwareModel = [[NSFileManager defaultManager] fileExistsAtPath: fg_ToNSString(HardwareModelPath)];
+							for (auto &Path : {HardwareModelPath, MachineIdentifierPath, AuxiliaryStoragePath, DiskPath, ResourceMinimumsPath})
+							{
+								if (![[NSFileManager defaultManager] fileExistsAtPath: fg_ToNSString(Path)])
+									continue;
+
+								if (!bHasHardwareModel)
+									return {.m_Error = "The bundle already contains {}. Installation may be incomplete"_f << Path};
+
+								return {.m_Error = "The bundle already contains {}"_f << Path};
+							}
+
+							CIncompleteBundle Incomplete;
+							CCreatedBundleFiles &CreatedFiles = Incomplete.m_Created;
+
+							bool bDirectoryExisted = [[NSFileManager defaultManager] fileExistsAtPath: fg_ToNSString(BundleDirectory)];
+
+							NSError *pError = nullptr;
+							if (![[NSFileManager defaultManager] createDirectoryAtURL: fg_ToFileURL(BundleDirectory) withIntermediateDirectories: true attributes: nullptr error: &pError])
+								return {.m_Error = "Failed to create bundle directory {}: {}"_f << BundleDirectory << fg_FromNSString([pError localizedDescription])};
+
+							if (!bDirectoryExisted)
+								CreatedFiles.m_Directory = BundleDirectory;
+
+							// Create MachineIdentifier exclusively to claim the bundle before writing anything else. Write HardwareModel
+							// only after installation succeeds so startup rejects an interrupted installation.
+							VZMacMachineIdentifier *pMachineIdentifier = [[VZMacMachineIdentifier alloc] init];
+							CStr WriteError = fg_CreateNewFile(MachineIdentifierPath, pMachineIdentifier.dataRepresentation, 0);
+							if (!WriteError.f_IsEmpty())
+								return {.m_Error = WriteError};
+
+							CreatedFiles.m_Files.f_Insert(MachineIdentifierPath);
+
+							// Save the minimum CPU count and memory size so later starts can honor them without the IPSW.
+							NSNumber *pMinimumCPUCount = @(pRequirements.minimumSupportedCPUCount);
+							NSNumber *pMinimumMemorySize = @(pRequirements.minimumSupportedMemorySize);
+							NSDictionary *pResourceMinimums = @{@"MinimumCPUCount" : pMinimumCPUCount, @"MinimumMemorySize" : pMinimumMemorySize};
+							NSData *pResourceMinimumsData =
+								[
+									NSPropertyListSerialization
+									dataWithPropertyList: pResourceMinimums
+									format: NSPropertyListXMLFormat_v1_0
+									options: 0
+									error: &pError
+								]
+							;
+							if (!pResourceMinimumsData)
+								return {.m_Error = "Failed to encode the minimum CPU count and memory size: {}"_f << fg_FromNSString([pError localizedDescription])};
+
+							WriteError = fg_CreateNewFile(ResourceMinimumsPath, pResourceMinimumsData, 0);
+							if (!WriteError.f_IsEmpty())
+								return {.m_Error = WriteError};
+
+							CreatedFiles.m_Files.f_Insert(ResourceMinimumsPath);
+
+							VZMacAuxiliaryStorage *pAuxiliaryStorage =
+								[
+									[VZMacAuxiliaryStorage alloc]
+									initCreatingStorageAtURL: fg_ToFileURL(AuxiliaryStoragePath)
+									hardwareModel: pRequirements.hardwareModel
+									options: 0
+									error: &pError
+								]
+							;
+							if (!pAuxiliaryStorage)
+								return {.m_Error = "Failed to create auxiliary storage: {}"_f << fg_FromNSString([pError localizedDescription])};
+
+							CreatedFiles.m_Files.f_Insert(AuxiliaryStoragePath);
+
+							WriteError = fg_CreateNewFile(DiskPath, nullptr, DiskSize);
+							if (!WriteError.f_IsEmpty())
+								return {.m_Error = WriteError};
+
+							CreatedFiles.m_Files.f_Insert(DiskPath);
+
+							VZVirtualMachineConfiguration *pConfiguration = [[VZVirtualMachineConfiguration alloc] init];
+
+							pConfiguration.CPUCount = nCPUs;
+							pConfiguration.memorySize = MemorySize;
+
+							{
+								VZMacPlatformConfiguration *pPlatform = [[VZMacPlatformConfiguration alloc] init];
+								pPlatform.hardwareModel = pRequirements.hardwareModel;
+								pPlatform.machineIdentifier = pMachineIdentifier;
+								pPlatform.auxiliaryStorage = pAuxiliaryStorage;
+
+								pConfiguration.platform = pPlatform;
+								pConfiguration.bootLoader = [[VZMacOSBootLoader alloc] init];
+							}
+
+							{
+								VZDiskImageStorageDeviceAttachment *pDiskAttachment =
+									[
+										[VZDiskImageStorageDeviceAttachment alloc]
+										initWithURL: fg_ToFileURL(DiskPath)
+										readOnly: false
+										error: &pError
+									]
+								;
+								if (!pDiskAttachment)
+									return {.m_Error = "Failed to attach {}: {}"_f << DiskPath << fg_FromNSString([pError localizedDescription])};
+
+								pConfiguration.storageDevices = @[[[VZVirtioBlockDeviceConfiguration alloc] initWithAttachment: pDiskAttachment]];
+							}
+
+							{
+								VZVirtioNetworkDeviceConfiguration *pNetwork = [[VZVirtioNetworkDeviceConfiguration alloc] init];
+								pNetwork.attachment = [[VZNATNetworkDeviceAttachment alloc] init];
+								pConfiguration.networkDevices = @[pNetwork];
+							}
+
+							if (![pConfiguration validateWithError: &pError])
+								return {.m_Error = "Invalid install configuration: {}"_f << fg_FromNSString([pError localizedDescription])};
+
+							return
+								{
+									.m_pConfiguration = pConfiguration
+									, .m_pHardwareModelData = pRequirements.hardwareModel.dataRepresentation
+									, .m_HardwareModelPath = HardwareModelPath
+									, .m_Incomplete = fg_Move(Incomplete)
+								}
+							;
+						}
+					}
+				)
+			;
+		}
+
+		if (!BundleResult.m_pConfiguration)
+			co_return DMibErrorInstance(BundleResult.m_Error);
+
+		VZVirtualMachineConfiguration *pConfiguration = BundleResult.m_pConfiguration;
+		NSData *pHardwareModelData = BundleResult.m_pHardwareModelData;
+		CStr HardwareModelPath = BundleResult.m_HardwareModelPath;
+
+		dispatch_queue_t pQueue = dispatch_queue_create("com.malterlib.virtualization.install", DISPATCH_QUEUE_SERIAL);
+
+		MalterlibVirtualMachineInstallation *pInstallation = [[MalterlibVirtualMachineInstallation alloc] init];
+		dispatch_group_t pInstallGroup = dispatch_group_create();
+
+		NConcurrency::TCPromiseFuturePair<void> InstallPromise;
+
+		{
+			TCBlockCapture<TCPromise<void>> Promise(InstallPromise.m_Promise);
+			NSURL *pRestoreImageURL;
+			@autoreleasepool
+			{
+				pRestoreImageURL = fg_ToFileURL(_Params.m_RestoreImagePath);
+			}
+
+			dispatch_group_enter(pInstallGroup);
+			dispatch_async
+				(
+					pQueue
+					, ^
+					{
+						fg_SystemThreadInit();
+
+						pInstallation->m_pVirtualMachine = [[VZVirtualMachine alloc] initWithConfiguration: pConfiguration queue: pQueue];
+						// The installer raises an exception if the restore image URL no longer points to a file on disk.
+						pInstallation->m_pInstaller = [[VZMacOSInstaller alloc] initWithVirtualMachine: pInstallation->m_pVirtualMachine restoreImageURL: pRestoreImageURL];
+
+						[
+							pInstallation->m_pInstaller
+							installWithCompletionHandler: ^(NSError *_pInstallError)
+							{
+								fg_SystemThreadInit();
+								if (_pInstallError)
+								{
+									Promise.m_Value.f_SetException
+										(
+											DMibErrorInstance("Failed to install macOS: {}"_f << fg_FromNSString([_pInstallError localizedDescription])).f_ExceptionPointer()
+										)
+									;
+								}
+								else
+								{
+									CStr WriteError = fg_CreateNewFile(HardwareModelPath, pHardwareModelData, 0);
+									if (!WriteError.f_IsEmpty())
+										Promise.m_Value.f_SetException(DMibErrorInstance(WriteError).f_ExceptionPointer());
+									else
+									{
+										pInstallation->m_bInstalled = true;
+										Promise.m_Value.f_SetResult();
+									}
+								}
+
+								dispatch_group_leave(pInstallGroup);
+							}
+						];
+					}
+				)
+			;
+		}
+
+		// Cancellation is asynchronous. Keep the machine and bundle alive until the installer calls its completion handler.
+		auto ReleaseInstallation = co_await fg_AsyncDestroy
+			(
+				[pInstallation, pInstallGroup, pQueue, CreatedFiles = BundleResult.m_Incomplete.f_Release()]() -> TCFuture<void>
+				{
+					MalterlibVirtualMachineInstallation *pLocalInstallation = pInstallation;
+					dispatch_group_t pLocalInstallGroup = pInstallGroup;
+					dispatch_queue_t pLocalQueue = pQueue;
+					CCreatedBundleFiles LocalCreatedFiles = CreatedFiles;
+
+					NConcurrency::TCPromiseFuturePair<void> ReleasedPromise;
+					{
+						TCBlockCapture<TCPromise<void>> Promise(ReleasedPromise.m_Promise);
+						TCBlockCapture<CCreatedBundleFiles> IncompleteFiles(LocalCreatedFiles);
+						dispatch_async
+							(
+								pLocalQueue
+								, ^
+								{
+									fg_SystemThreadInit();
+
+									[pLocalInstallation->m_pInstaller.progress cancel];
+								}
+							)
+						;
+						dispatch_group_notify
+							(
+								pLocalInstallGroup
+								, pLocalQueue
+								, ^
+								{
+									fg_SystemThreadInit();
+
+									pLocalInstallation->m_pInstaller = nullptr;
+									pLocalInstallation->m_pVirtualMachine = nullptr;
+
+									if (!pLocalInstallation->m_bInstalled)
+										IncompleteFiles.m_Value.f_Remove();
+
+									Promise.m_Value.f_SetResult();
+								}
+							)
+						;
+					}
+
+					co_await fg_Move(ReleasedPromise.m_Future);
+
+					co_return {};
+				}
+			)
+		;
+
+		dispatch_source_t pProgressTimer = nullptr;
+		if (_fOnProgress)
+		{
+			pProgressTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, pQueue);
+			dispatch_source_set_timer(pProgressTimer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, NSEC_PER_SEC / 10);
+
+			TCBlockCapture<NFunction::TCFunction<void (fp64 _Progress)>> OnProgress(_fOnProgress);
+			dispatch_source_set_event_handler
+				(
+					pProgressTimer
+					, ^
+					{
+						fg_SystemThreadInit();
+
+						if (pInstallation->m_pInstaller)
+							OnProgress.m_Value(pInstallation->m_pInstaller.progress.fractionCompleted);
+					}
+				)
+			;
+			dispatch_resume(pProgressTimer);
+		}
+
+		// Normal completion waits for the last progress callback. On abort, asynchronous cleanup handles that wait.
+		auto DrainProgress = co_await fg_AsyncDestroy
+			(
+				[pProgressTimer]() -> TCFuture<void>
+				{
+					dispatch_source_t pTimer = pProgressTimer;
+					if (!pTimer)
+						co_return {};
+
+					// Cancelling the timer can return early. Its cancellation handler runs after any active callback finishes.
+					NConcurrency::TCPromiseFuturePair<void> CancelledPromise;
+					{
+						TCBlockCapture<TCPromise<void>> Promise(CancelledPromise.m_Promise);
+						dispatch_source_set_cancel_handler
+							(
+								pTimer
+								, ^
+								{
+									fg_SystemThreadInit();
+
+									Promise.m_Value.f_SetResult();
+								}
+							)
+						;
+					}
+
+					dispatch_source_cancel(pTimer);
+					co_await fg_Move(CancelledPromise.m_Future);
+
+					co_return {};
+				}
+			)
+		;
+
+		auto Result = co_await fg_Move(InstallPromise.m_Future).f_Wrap();
+
+		co_await fg_Move(DrainProgress);
+		co_await fg_Move(ReleaseInstallation);
+
+		if (!Result)
+			co_return Result.f_GetException();
+
+		co_return {};
+	}
 }
 
 #else
@@ -745,6 +1312,11 @@ namespace NMib::NVirtualization
 	NConcurrency::TCActor<CVirtualMachineActor> fg_CreateVirtualMachine_MacOS(CVirtualMachineConfig &&_Config)
 	{
 		DMibError("Virtualization is not available on this host");
+	}
+
+	NConcurrency::TCFuture<void> fg_CreateMacOSVMImage_MacOS(CMacOSVMImageCreateParams _Params, NFunction::TCFunction<void (fp64 _Progress)> _fOnProgress)
+	{
+		co_return DMibErrorInstance("Virtualization is not available on this host");
 	}
 }
 
