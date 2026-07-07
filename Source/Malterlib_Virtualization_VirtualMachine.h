@@ -5,6 +5,7 @@
 
 #include <Mib/Core/Core>
 #include <Mib/Concurrency/ConcurrencyManager>
+#include <Mib/Function/Function>
 
 namespace NMib::NVirtualization
 {
@@ -50,6 +51,17 @@ namespace NMib::NVirtualization
 
 	bool fg_IsVirtualizationBackendAvailable(EVirtualizationBackend _Backend);
 	NConcurrency::TCActor<CVirtualMachineActor> fg_CreateVirtualMachine(EVirtualizationBackend _Backend, CVirtualMachineConfig &&_Config);
+
+	struct CMacOSVMImageCreateParams
+	{
+		NStr::CStr m_BundleDirectory;  // Image creation preserves existing bundle files.
+		NStr::CStr m_RestoreImagePath; // The path must name a macOS IPSW restore image.
+		uint32 m_CPUCount = 0;         // Zero selects the default.
+		uint64 m_MemoryMB = 0;         // Zero selects the default.
+		uint64 m_DiskSizeGB = 0;       // Zero selects the default.
+	};
+
+	NConcurrency::TCFuture<void> fg_CreateMacOSVMImage(CMacOSVMImageCreateParams _Params, NFunction::TCFunction<void (fp64 _Progress)> _fOnProgress = {});
 }
 
 #ifndef DMibPNoShortCuts
