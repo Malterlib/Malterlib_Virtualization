@@ -30,6 +30,11 @@ namespace NMib::NVirtualization
 		}
 	}
 
+	CMacOSGuestProvisioning::operator bool () const
+	{
+		return !m_Username.f_IsEmpty();
+	}
+
 	bool fg_IsVirtualizationBackendAvailable(EVirtualizationBackend _Backend)
 	{
 		switch (fg_ResolveBackend(_Backend))
