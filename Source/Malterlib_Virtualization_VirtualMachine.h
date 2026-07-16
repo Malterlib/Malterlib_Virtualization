@@ -32,6 +32,17 @@ namespace NMib::NVirtualization
 		, EVirtualMachineCapability_LinuxGuests   = DMibBit(2)
 	};
 
+	struct CMacOSGuestProvisioning
+	{
+		explicit operator bool () const;
+
+		NStr::CStr m_FullName;
+		NStr::CStr m_Username;
+		NStr::CStr m_Password;             // AppManager also stores this password as plaintext in the image bundle's Provisioning.json.
+		bool m_bAutoLogin = false;
+		bool m_bEnableRemoteLogin = false; // Enables SSH access to the guest.
+	};
+
 	struct CVirtualMachineConfig
 	{
 		NStr::CStr m_BundleDirectory;                              // Holds Disk.img, and for macOS guests AuxiliaryStorage, HardwareModel and MachineIdentifier
@@ -39,6 +50,7 @@ namespace NMib::NVirtualization
 		uint64 m_MemoryMB = 0;                                     // 0 selects the backend default
 		NContainer::TCMap<NStr::CStr, NStr::CStr> m_SharedFolders; // Tag to host path, shared read/write
 		bool m_bGraphics = false;                                  // Also attaches guest keyboard and pointing devices
+		CMacOSGuestProvisioning m_Provisioning;                    // A nonempty username requests first-boot provisioning and enables m_bGraphics
 	};
 
 	struct CVirtualMachineActor : public NConcurrency::CActor

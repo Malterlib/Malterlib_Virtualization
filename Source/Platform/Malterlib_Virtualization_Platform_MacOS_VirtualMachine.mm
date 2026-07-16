@@ -14,7 +14,7 @@
 #include <pthread.h>
 #include <signal.h>
 
-// Callers of fg_CreateVirtualMachine check for macOS 12, the window and image creation check it themselves, and later APIs are guarded at use
+// The VM backend requires macOS 12. Guard newer APIs at the call site or when creating the options that enable them.
 #pragma clang diagnostic ignored "-Wunguarded-availability-new"
 
 namespace NMib::NVirtualization
@@ -659,6 +659,52 @@ namespace NMib::NVirtualization
 
 			return pConfiguration;
 		}
+
+		// Pass an empty o_Error. A null result means a plain start unless o_Error contains a failure.
+		// Provisioning requires the macOS 27 SDK and host. A macOS 27 or later guest applies the options on its first boot after restore.
+		// Older guests ignore the options and run Setup Assistant.
+		VZVirtualMachineStartOptions *fg_CreateStartOptions(CVirtualMachineConfig const &_Config, CStr &o_Error)
+		{
+			auto &Provisioning = _Config.m_Provisioning;
+			if (!Provisioning)
+				return nullptr;
+
+			o_Error = fg_CheckConvertible(Provisioning.m_FullName, "Provisioning full name");
+			if (o_Error.f_IsEmpty())
+				o_Error = fg_CheckConvertible(Provisioning.m_Username, "Provisioning username");
+			if (o_Error.f_IsEmpty() && !fg_ToNSString(Provisioning.m_Password))
+				o_Error = "The provisioning password is not valid UTF-8";
+			if (!o_Error.f_IsEmpty())
+				return nullptr;
+
+#	if defined(MAC_OS_VERSION_27_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= MAC_OS_VERSION_27_0
+			if (@available(macOS 27.0, *))
+			{
+				VZMacGuestProvisioningOptions *pProvisioning = [[VZMacGuestProvisioningOptions alloc] init];
+				pProvisioning.fullName = fg_ToNSString(Provisioning.m_FullName.f_IsEmpty() ? Provisioning.m_Username : Provisioning.m_FullName);
+				pProvisioning.username = fg_ToNSString(Provisioning.m_Username);
+				pProvisioning.password = fg_ToNSString(Provisioning.m_Password);
+				pProvisioning.logsInAutomatically = Provisioning.m_bAutoLogin;
+				pProvisioning.enablesRemoteLogin = Provisioning.m_bEnableRemoteLogin;
+
+				VZMacOSVirtualMachineStartOptions *pStartOptions = [[VZMacOSVirtualMachineStartOptions alloc] init];
+
+				NSError *pError = nullptr;
+				if (![pStartOptions setGuestProvisioningOptions: pProvisioning error: &pError])
+				{
+					o_Error = "Invalid guest provisioning options: {}"_f << fg_FromNSString([pError localizedDescription]);
+					return nullptr;
+				}
+
+				return pStartOptions;
+			}
+
+			o_Error = "Guest provisioning requires a macOS 27 host";
+#	else
+			o_Error = "Guest provisioning requires a build with the macOS 27 SDK";
+#	endif
+			return nullptr;
+		}
 	}
 
 	struct CVirtualMachineActor_MacOS : public CVirtualMachineActor
@@ -721,6 +767,9 @@ namespace NMib::NVirtualization
 	CVirtualMachineActor_MacOS::CVirtualMachineActor_MacOS(CVirtualMachineConfig &&_Config)
 		: mp_Config(fg_Move(_Config))
 	{
+		// A provisioned guest needs a display to finish its first boot.
+		if (mp_Config.m_Provisioning)
+			mp_Config.m_bGraphics = true;
 	}
 
 	NConcurrency::TCFuture<void> CVirtualMachineActor_MacOS::f_Start()
@@ -1036,6 +1085,18 @@ namespace NMib::NVirtualization
 
 		VZVirtualMachineConfiguration *pConfiguration = ConfigurationResult.m_pConfiguration;
 
+		CStr StartOptionsError;
+		VZVirtualMachineStartOptions *pStartOptions = nullptr;
+
+		// Actor workers have no autorelease pool, and validating the provisioning options can autorelease objects, an NSError among them
+		@autoreleasepool
+		{
+			pStartOptions = fg_CreateStartOptions(mp_Config, StartOptionsError);
+		}
+
+		if (!StartOptionsError.f_IsEmpty())
+			co_return DMibErrorInstance(StartOptionsError);
+
 		mp_pQueue = dispatch_queue_create("com.malterlib.virtualization", DISPATCH_QUEUE_SERIAL);
 
 		NConcurrency::TCPromiseFuturePair<void> StartPromise;
@@ -1080,7 +1141,10 @@ namespace NMib::NVirtualization
 						}
 					;
 
-					[mp_pVirtualMachine startWithCompletionHandler: fCompletion];
+					if (pStartOptions)
+						[mp_pVirtualMachine startWithOptions: pStartOptions completionHandler: fCompletion];
+					else
+						[mp_pVirtualMachine startWithCompletionHandler: fCompletion];
 				}
 			)
 		;
@@ -1173,6 +1237,11 @@ namespace NMib::NVirtualization
 			if (![pConfiguration validateWithError: &pError])
 				return "Invalid virtual machine configuration: {}"_f << fg_FromNSString([pError localizedDescription]);
 
+			CStr StartOptionsError;
+			VZVirtualMachineStartOptions *pStartOptions = fg_CreateStartOptions(_Config, StartOptionsError);
+			if (!StartOptionsError.f_IsEmpty())
+				return StartOptionsError;
+
 			// The AppKit view drives the machine from the main thread, so the machine must use the main queue.
 			VZVirtualMachine *pVirtualMachine = [[VZVirtualMachine alloc] initWithConfiguration: pConfiguration queue: dispatch_get_main_queue()];
 
@@ -1247,7 +1316,10 @@ namespace NMib::NVirtualization
 				}
 			;
 
-			[pVirtualMachine startWithCompletionHandler: fStartCompletion];
+			if (pStartOptions)
+				[pVirtualMachine startWithOptions: pStartOptions completionHandler: fStartCompletion];
+			else
+				[pVirtualMachine startWithCompletionHandler: fStartCompletion];
 
 			[pApplication run];
 
