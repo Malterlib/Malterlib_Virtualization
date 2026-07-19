@@ -604,6 +604,24 @@ namespace NMib::NVirtualization
 			{
 				VZVirtioNetworkDeviceConfiguration *pNetwork = [[VZVirtioNetworkDeviceConfiguration alloc] init];
 				pNetwork.attachment = [[VZNATNetworkDeviceAttachment alloc] init];
+
+				if (!_Config.m_MACAddress.f_IsEmpty())
+				{
+					if (!fg_CheckConvertible(_Config.m_MACAddress, "MAC address", o_pError))
+						return nullptr;
+
+					VZMACAddress *pMACAddress = [[VZMACAddress alloc] initWithString: fg_ToNSString(_Config.m_MACAddress)];
+					if (!pMACAddress)
+					{
+						if (o_pError)
+							*o_pError = fg_CreateError("Invalid MAC address '{}'"_f << _Config.m_MACAddress);
+
+						return nullptr;
+					}
+
+					pNetwork.MACAddress = pMACAddress;
+				}
+
 				pConfiguration.networkDevices = @[pNetwork];
 			}
 

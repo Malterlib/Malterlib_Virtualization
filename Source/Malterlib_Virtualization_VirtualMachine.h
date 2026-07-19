@@ -49,6 +49,7 @@ namespace NMib::NVirtualization
 		uint32 m_CPUCount = 0;                                     // 0 selects the backend default
 		uint64 m_MemoryMB = 0;                                     // 0 selects the backend default
 		NContainer::TCMap<NStr::CStr, NStr::CStr> m_SharedFolders; // Tag to host path, shared read/write
+		NStr::CStr m_MACAddress;                                   // "aa:bb:cc:dd:ee:ff", empty selects a random address
 		bool m_bGraphics = false;                                  // Also attaches guest keyboard and pointing devices
 		CMacOSGuestProvisioning m_Provisioning;                    // A nonempty username requests first-boot provisioning and enables m_bGraphics
 	};
