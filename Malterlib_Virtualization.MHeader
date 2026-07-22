@@ -61,6 +61,16 @@ Repository
 			Indirect true
 		}
 	}
+	%Dependency "AppKit"
+	{
+		!!PlatformIsDarwin true
+
+		Dependency
+		{
+			Type "Framework"
+			Indirect true
+		}
+	}
 }
 
 Property

@@ -8,10 +8,27 @@
 #include <Mib/Concurrency/AsyncDestroy>
 
 #import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
 #import <Virtualization/Virtualization.h>
 
-// Callers of fg_CreateVirtualMachine check for macOS 12, and image creation checks it itself
+#include <pthread.h>
+#include <signal.h>
+
+// Callers of fg_CreateVirtualMachine check for macOS 12, the window and image creation check it themselves, and later APIs are guarded at use
 #pragma clang diagnostic ignored "-Wunguarded-availability-new"
+
+namespace NMib::NVirtualization
+{
+	bool fg_HasGraphicalSession_MacOS()
+	{
+		CFDictionaryRef pSession = CGSessionCopyCurrentDictionary();
+		if (!pSession)
+			return false;
+
+		CFRelease(pSession);
+		return true;
+	}
+}
 
 // The SDK declares macOS guest types only when targeting Apple silicon.
 #if defined(__arm64__)
@@ -27,6 +44,244 @@
 @end
 
 @implementation MalterlibVirtualMachineInstallation
+@end
+
+@interface MalterlibVirtualMachineWindowController : NSObject <NSWindowDelegate, VZVirtualMachineDelegate, NSApplicationDelegate>
+{
+@public
+	VZVirtualMachine *m_pVirtualMachine;
+	NSWindow *m_pWindow;
+	NSString *m_pError;
+	dispatch_source_t m_pTerminateSignalSource;
+	dispatch_source_t m_pInterruptSignalSource;
+	struct sigaction m_PreviousTerminateAction;
+	struct sigaction m_PreviousInterruptAction;
+	bool m_bHostedSession;
+	bool m_bRequestedStop;
+	umint m_nDeferredStopRequests;
+	bool m_bDone;
+}
+
+- (void)endSession;
+- (void)startDidFinish;
+
+@end
+
+@implementation MalterlibVirtualMachineWindowController
+
+- (void)endSession
+{
+	if (m_bDone)
+		return;
+
+	m_bDone = true;
+
+	if (m_pTerminateSignalSource)
+	{
+		dispatch_source_cancel(m_pTerminateSignalSource);
+		m_pTerminateSignalSource = nullptr;
+		sigaction(SIGTERM, &m_PreviousTerminateAction, nullptr);
+	}
+	if (m_pInterruptSignalSource)
+	{
+		dispatch_source_cancel(m_pInterruptSignalSource);
+		m_pInterruptSignalSource = nullptr;
+		sigaction(SIGINT, &m_PreviousInterruptAction, nullptr);
+	}
+
+	m_pWindow.delegate = nullptr;
+	[m_pWindow close];
+
+	// AppKit stop: leaves an idle event loop asleep. Posting an event wakes it so the loop can return.
+	[NSApp stop: nullptr];
+	[
+		NSApp
+		postEvent:
+		[
+			NSEvent
+			otherEventWithType: NSEventTypeApplicationDefined
+			location: NSZeroPoint
+			modifierFlags: 0
+			timestamp: 0
+			windowNumber: 0
+			context: nullptr
+			subtype: 0
+			data1: 0
+			data2: 0
+		]
+		atStart: NO
+	];
+}
+
+- (void)requestStop
+{
+	if (m_bDone)
+		return;
+
+	VZVirtualMachineState State = m_pVirtualMachine.state;
+	if (State == VZVirtualMachineStateStopped || State == VZVirtualMachineStateError)
+	{
+		[self endSession];
+		return;
+	}
+
+	// Virtualization.framework rejects stop requests during startup.
+	if (State == VZVirtualMachineStateStarting)
+	{
+		++m_nDeferredStopRequests;
+		return;
+	}
+
+	if (State == VZVirtualMachineStateStopping)
+		return;
+
+	// An accepted shutdown request only signals the guest. The delegate ends the session once the guest stops.
+	if (!m_bRequestedStop && [m_pVirtualMachine canRequestStop])
+	{
+		m_bRequestedStop = true;
+
+		NSError *pError = nullptr;
+		if ([m_pVirtualMachine requestStopWithError: &pError])
+		{
+			// The host waits for this process to exit, so a hosted session must end even if the guest ignores shutdown and no user repeats the request.
+			// Use the same grace period as the headless backend before forcing the guest to stop.
+			if (m_bHostedSession)
+			{
+				constexpr int64_t c_StopGracePeriodSeconds = 30;
+				dispatch_after
+					(
+						dispatch_time(DISPATCH_TIME_NOW, c_StopGracePeriodSeconds * int64_t(NSEC_PER_SEC))
+						, dispatch_get_main_queue()
+						, ^
+						{
+							[self requestStop];
+						}
+					)
+				;
+			}
+
+			return;
+		}
+
+		DMibLogWithCategory
+			(
+				Malterlib/Virtualization
+				, Warning
+				, "Failed to request the guest to stop, forcing the stop: {}"
+				, NMib::NStr::CStr(pError ? [[pError localizedDescription] UTF8String] : "No error was reported")
+			)
+		;
+	}
+
+	[
+		m_pVirtualMachine
+		stopWithCompletionHandler: ^(NSError *_pStopError)
+		{
+			if (_pStopError)
+			{
+				// A stop error can race with guest shutdown. Only a terminal state confirms that the session can end.
+				VZVirtualMachineState StopState = m_pVirtualMachine.state;
+				if (StopState != VZVirtualMachineStateStopped && StopState != VZVirtualMachineStateError)
+				{
+					DMibLogWithCategory(Malterlib/Virtualization, Error, "Failed to stop the virtual machine: {}", NMib::NStr::CStr([[_pStopError localizedDescription] UTF8String]));
+					return;
+				}
+
+				if (StopState == VZVirtualMachineStateError && !m_pError)
+					m_pError = [_pStopError localizedDescription];
+			}
+
+			[self endSession];
+		}
+	];
+}
+
+- (void)startDidFinish
+{
+	// Preserve repeated requests because a second request forces a stop if the guest is still running.
+	umint nRequests = m_nDeferredStopRequests;
+	m_nDeferredStopRequests = 0;
+
+	for (umint iRequest = 0; iRequest < nRequests; ++iRequest)
+		[self requestStop];
+}
+
+// The source takes over _Signal. Its caller must restore the prior signal action after cancelling the source.
+- (dispatch_source_t)makeStopSignalSource: (int)_Signal previousAction: (struct sigaction *)o_pPreviousAction
+{
+	struct sigaction IgnoreAction = {};
+	IgnoreAction.sa_handler = SIG_IGN;
+	sigemptyset(&IgnoreAction.sa_mask);
+	sigaction(_Signal, &IgnoreAction, o_pPreviousAction);
+
+	dispatch_source_t pSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, (uintptr_t)_Signal, 0, dispatch_get_main_queue());
+	// The dispatch source stays alive while its handler runs. An unretained capture avoids a retain cycle with the handler.
+	__unsafe_unretained dispatch_source_t pWeakSource = pSource;
+	dispatch_source_set_event_handler
+		(
+			pSource
+			, ^
+			{
+				// Dispatch can coalesce multiple signals into one call. Handle each signal so a second request can force the guest to stop.
+				for (unsigned long iSignal = 0, nSignals = dispatch_source_get_data(pWeakSource); iSignal < nSignals; ++iSignal)
+					[self requestStop];
+			}
+		)
+	;
+	dispatch_resume(pSource);
+
+	return pSource;
+}
+
+- (void)installHostStopSignalHandlers
+{
+	m_pTerminateSignalSource = [self makeStopSignalSource: SIGTERM previousAction: &m_PreviousTerminateAction];
+	m_pInterruptSignalSource = [self makeStopSignalSource: SIGINT previousAction: &m_PreviousInterruptAction];
+}
+
+- (BOOL)windowShouldClose: (NSWindow *)_pSender
+{
+	if (m_bDone)
+		return YES;
+
+	if (m_bHostedSession)
+	{
+		[m_pWindow orderOut: nullptr];
+		return NO;
+	}
+
+	[self requestStop];
+
+	return NO;
+}
+
+// Cancels the quit request to avoid powering off the guest and requests guest shutdown. The window session ends when the guest stops.
+- (NSApplicationTerminateReply)applicationShouldTerminate: (NSApplication *)_pApplication
+{
+	[self requestStop];
+
+	return NSTerminateCancel;
+}
+
+- (BOOL)applicationShouldHandleReopen: (NSApplication *)_pApplication hasVisibleWindows: (BOOL)_bHasVisibleWindows
+{
+	[m_pWindow makeKeyAndOrderFront: nullptr];
+	return NO;
+}
+
+- (void)guestDidStopVirtualMachine: (VZVirtualMachine *)_pVirtualMachine
+{
+	[self endSession];
+}
+
+- (void)virtualMachine: (VZVirtualMachine *)_pVirtualMachine didStopWithError: (NSError *)_pStopError
+{
+	if (!m_pError)
+		m_pError = [_pStopError localizedDescription];
+
+	[self endSession];
+}
+
 @end
 
 namespace NMib::NVirtualization
@@ -382,6 +637,24 @@ namespace NMib::NVirtualization
 					[pDirectorySharingDevices addObject: pDevice];
 				}
 				pConfiguration.directorySharingDevices = pDirectorySharingDevices;
+			}
+
+			if (_Config.m_bGraphics)
+			{
+				VZMacGraphicsDeviceConfiguration *pGraphics = [[VZMacGraphicsDeviceConfiguration alloc] init];
+				pGraphics.displays = @[[[VZMacGraphicsDisplayConfiguration alloc] initWithWidthInPixels: 2560 heightInPixels: 1600 pixelsPerInch: 226]];
+				pConfiguration.graphicsDevices = @[pGraphics];
+
+				// The Mac keyboard and trackpad require macOS 13 or later in the guest. Older guests recognize the USB devices.
+				if (@available(macOS 14.0, *))
+					pConfiguration.keyboards = @[[[VZMacKeyboardConfiguration alloc] init], [[VZUSBKeyboardConfiguration alloc] init]];
+				else
+					pConfiguration.keyboards = @[[[VZUSBKeyboardConfiguration alloc] init]];
+
+				if (@available(macOS 13.0, *))
+					pConfiguration.pointingDevices = @[[[VZMacTrackpadConfiguration alloc] init], [[VZUSBScreenCoordinatePointingDeviceConfiguration alloc] init]];
+				else
+					pConfiguration.pointingDevices = @[[[VZUSBScreenCoordinatePointingDeviceConfiguration alloc] init]];
 			}
 
 			return pConfiguration;
@@ -872,6 +1145,124 @@ namespace NMib::NVirtualization
 		return NConcurrency::fg_ConstructActor<CVirtualMachineActor_MacOS>(fg_Move(_Config));
 	}
 
+	CStr fg_RunVirtualMachineWindow_MacOS(CVirtualMachineConfig &&_Config, CStr const &_Title, EVirtualMachineWindowFlag _Flags, NFunction::TCFunction<void ()> const &_fOnRunning)
+	{
+		if (!fg_IsVirtualizationAvailable_MacOS())
+			return "Virtualization is not available on this host";
+
+		if (!pthread_main_np())
+			return "The virtual machine window must be run from the process main thread";
+
+		// AppKit aborts on initialization without a connection to the window server.
+		if (!fg_HasGraphicalSession_MacOS())
+			return "No graphical session is available for the virtual machine window";
+
+		CStr Error = fg_CheckConvertible(_Title, "Window title");
+		if (!Error.f_IsEmpty())
+			return Error;
+
+		@autoreleasepool
+		{
+			_Config.m_bGraphics = true;
+
+			NSError *pError = nullptr;
+			VZVirtualMachineConfiguration *pConfiguration = fg_CreateConfiguration(_Config, &pError);
+			if (!pConfiguration)
+				return "Failed to create virtual machine configuration: {}"_f << fg_FromNSString([pError localizedDescription]);
+
+			if (![pConfiguration validateWithError: &pError])
+				return "Invalid virtual machine configuration: {}"_f << fg_FromNSString([pError localizedDescription]);
+
+			// The AppKit view drives the machine from the main thread, so the machine must use the main queue.
+			VZVirtualMachine *pVirtualMachine = [[VZVirtualMachine alloc] initWithConfiguration: pConfiguration queue: dispatch_get_main_queue()];
+
+			NSApplication *pApplication = [NSApplication sharedApplication];
+			[pApplication setActivationPolicy: NSApplicationActivationPolicyRegular];
+
+			// AppKit requires menu items for the Close Window and Quit shortcuts.
+			{
+				NSMenu *pMainMenu = [[NSMenu alloc] init];
+				NSMenuItem *pAppMenuItem = [[NSMenuItem alloc] init];
+				[pMainMenu addItem: pAppMenuItem];
+
+				NSMenu *pAppMenu = [[NSMenu alloc] init];
+				[pAppMenu addItemWithTitle: @"Close Window" action: @selector(performClose:) keyEquivalent: @"w"];
+				[pAppMenu addItemWithTitle: @"Quit" action: @selector(terminate:) keyEquivalent: @"q"];
+				pAppMenuItem.submenu = pAppMenu;
+
+				pApplication.mainMenu = pMainMenu;
+			}
+
+			MalterlibVirtualMachineWindowController *pController = [[MalterlibVirtualMachineWindowController alloc] init];
+			pController->m_pVirtualMachine = pVirtualMachine;
+			pController->m_bHostedSession = (_Flags & EVirtualMachineWindowFlag_Host) != EVirtualMachineWindowFlag_None;
+
+			pApplication.delegate = pController;
+
+			if (pController->m_bHostedSession)
+				[pController installHostStopSignalHandlers];
+
+			VZVirtualMachineView *pView = [[VZVirtualMachineView alloc] init];
+			pView.virtualMachine = pVirtualMachine;
+			if (@available(macOS 14.0, *))
+				pView.automaticallyReconfiguresDisplay = true;
+
+			NSWindow *pWindow =
+				[
+					[NSWindow alloc]
+					initWithContentRect: NSMakeRect(0, 0, 1280, 800)
+					styleMask: NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
+					backing: NSBackingStoreBuffered
+					defer: NO
+				]
+			;
+			pWindow.releasedWhenClosed = NO;
+			pWindow.title = fg_ToNSString(_Title);
+			pWindow.contentView = pView;
+			pWindow.delegate = pController;
+			pController->m_pWindow = pWindow;
+
+			pVirtualMachine.delegate = pController;
+
+			[pWindow center];
+			[pWindow makeKeyAndOrderFront: nullptr];
+			[pApplication activateIgnoringOtherApps: YES];
+
+			__block CStr StartError;
+			TCBlockCapture<NFunction::TCFunction<void ()>> OnRunning(_fOnRunning);
+			void (^fStartCompletion)(NSError *_pStartError) = ^(NSError *_pStartError)
+				{
+					if (_pStartError)
+					{
+						StartError = "Failed to start virtual machine: {}"_f << fg_FromNSString([_pStartError localizedDescription]);
+						[pController endSession];
+					}
+					else
+					{
+						if (OnRunning.m_Value)
+							OnRunning.m_Value();
+
+						[pController startDidFinish];
+					}
+				}
+			;
+
+			[pVirtualMachine startWithCompletionHandler: fStartCompletion];
+
+			[pApplication run];
+
+			pVirtualMachine.delegate = nullptr;
+			pView.virtualMachine = nullptr;
+
+			if (StartError)
+				Error = fg_Move(StartError);
+			else if (pController->m_pError)
+				Error = "The virtual machine stopped with an error: {}"_f << fg_FromNSString(pController->m_pError);
+		}
+
+		return Error;
+	}
+
 	NConcurrency::TCFuture<void> fg_CreateMacOSVMImage_MacOS(CMacOSVMImageCreateParams _Params, NFunction::TCFunction<void (fp64 _Progress)> _fOnProgress)
 	{
 		if (!fg_IsVirtualizationAvailable_MacOS())
@@ -1281,6 +1672,12 @@ namespace NMib::NVirtualization
 	NConcurrency::TCActor<CVirtualMachineActor> fg_CreateVirtualMachine_MacOS(CVirtualMachineConfig &&_Config)
 	{
 		DMibError("Virtualization is not available on this host");
+	}
+
+	auto fg_RunVirtualMachineWindow_MacOS(CVirtualMachineConfig &&_Config, NStr::CStr const &_Title, EVirtualMachineWindowFlag _Flags, NFunction::TCFunction<void ()> const &_fOnRunning)
+		-> NStr::CStr
+	{
+		return "Virtualization is not available on this host";
 	}
 
 	NConcurrency::TCFuture<void> fg_CreateMacOSVMImage_MacOS(CMacOSVMImageCreateParams _Params, NFunction::TCFunction<void (fp64 _Progress)> _fOnProgress)

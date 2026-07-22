@@ -38,6 +38,7 @@ namespace NMib::NVirtualization
 		uint32 m_CPUCount = 0;                                     // 0 selects the backend default
 		uint64 m_MemoryMB = 0;                                     // 0 selects the backend default
 		NContainer::TCMap<NStr::CStr, NStr::CStr> m_SharedFolders; // Tag to host path, shared read/write
+		bool m_bGraphics = false;                                  // Also attaches guest keyboard and pointing devices
 	};
 
 	struct CVirtualMachineActor : public NConcurrency::CActor
@@ -51,6 +52,25 @@ namespace NMib::NVirtualization
 
 	bool fg_IsVirtualizationBackendAvailable(EVirtualizationBackend _Backend);
 	NConcurrency::TCActor<CVirtualMachineActor> fg_CreateVirtualMachine(EVirtualizationBackend _Backend, CVirtualMachineConfig &&_Config);
+
+	bool fg_HasGraphicalSession();
+
+	enum EVirtualMachineWindowFlag : uint32
+	{
+		EVirtualMachineWindowFlag_None   = 0
+		, EVirtualMachineWindowFlag_Host = DMibBit(0) // Closing a window hosted for another process hides the window and leaves the guest running.
+	};
+
+	auto fg_RunVirtualMachineWindow
+		(
+			EVirtualizationBackend _Backend
+			, CVirtualMachineConfig &&_Config
+			, NStr::CStr const &_Title
+			, EVirtualMachineWindowFlag _Flags = EVirtualMachineWindowFlag_None
+			, NFunction::TCFunction<void ()> const &_fOnRunning = {}
+		)
+		-> NStr::CStr
+	;
 
 	struct CMacOSVMImageCreateParams
 	{
