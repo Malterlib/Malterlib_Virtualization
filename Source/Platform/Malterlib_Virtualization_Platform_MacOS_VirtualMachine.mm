@@ -737,6 +737,7 @@ namespace NMib::NVirtualization
 
 		NConcurrency::TCFuture<void> f_Start() override;
 		NConcurrency::TCFuture<void> f_Stop() override;
+		NConcurrency::TCFuture<bool> f_WaitForStop(fp64 _TimeoutSeconds) override;
 		NConcurrency::TCFuture<void> f_ForceStop() override;
 		NConcurrency::TCFuture<EVirtualMachineState> f_GetState() override;
 		NConcurrency::TCFuture<EVirtualMachineCapability> f_GetCapabilities() override;
@@ -862,6 +863,43 @@ namespace NMib::NVirtualization
 			co_return Result.f_GetException();
 
 		co_return {};
+	}
+
+	// Waits without requesting shutdown. Observes the machine present at the first poll outside Starting, even if a later start replaces it.
+	// Returns true if the first poll outside Starting finds no machine or a poll finds the selected machine stopped or failed.
+	// Otherwise returns false when nominal 0.5-second poll intervals reach _TimeoutSeconds, including while startup is pending.
+	// Scheduling delays can extend the actual wait.
+	NConcurrency::TCFuture<bool> CVirtualMachineActor_MacOS::f_WaitForStop(fp64 _TimeoutSeconds)
+	{
+		VZVirtualMachine *pObservedMachine = nullptr;
+		dispatch_queue_t pObservedQueue = nullptr;
+
+		for (fp64 Waited = 0.0;; Waited += 0.5)
+		{
+			if (!pObservedMachine && mp_State != EVirtualMachineState_Starting)
+			{
+				if (!mp_pVirtualMachine)
+					co_return true;
+
+				pObservedMachine = mp_pVirtualMachine;
+				pObservedQueue = mp_pQueue;
+			}
+
+			if (pObservedMachine)
+			{
+				VZVirtualMachineState State = fsp_GetMachineState(pObservedMachine, pObservedQueue);
+				if (State == VZVirtualMachineStateStopped || State == VZVirtualMachineStateError)
+				{
+					fp_UpdateStateFromMachine();
+					co_return true;
+				}
+			}
+
+			if (Waited >= _TimeoutSeconds)
+				co_return false;
+
+			co_await NConcurrency::fg_Timeout(0.5);
+		}
 	}
 
 	NConcurrency::TCFuture<void> CVirtualMachineActor_MacOS::f_ForceStop()
