@@ -58,6 +58,7 @@ namespace NMib::NVirtualization
 	{
 		virtual NConcurrency::TCFuture<void> f_Start() = 0;
 		virtual NConcurrency::TCFuture<void> f_Stop() = 0;
+		virtual NConcurrency::TCFuture<bool> f_WaitForStop(fp64 _TimeoutSeconds) = 0;
 		virtual NConcurrency::TCFuture<void> f_ForceStop() = 0;
 		virtual NConcurrency::TCFuture<EVirtualMachineState> f_GetState() = 0;
 		virtual NConcurrency::TCFuture<EVirtualMachineCapability> f_GetCapabilities() = 0;
