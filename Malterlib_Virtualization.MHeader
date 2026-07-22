@@ -1,0 +1,100 @@
+// Copyright © Unbroken AB
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+Import "../Core/Lib_Malterlib.MTarget"
+
+Repository
+{
+	!!MalterlibRepoName "Malterlib_Virtualization.git"
+
+	License #<CommentStyles> =+ {
+		Path: ["Resources/macOS/*.entitlements"]
+		, LinePrefix: "<!-- "
+		, LineSuffix: " -->"
+		, IsXml: true
+	}
+}
+
+%Group "{Malterlib}/{Lib_Malterlib_Virtualization}"
+{
+	%Group "Virtualization"
+	{
+		%Group "Include"
+		{
+			Compile.Type "C++"
+			{
+				!!DocumentationEnabled true
+			}
+			%File "Include/Mib/Virtualization/^*"
+		}
+		%File "Source/*"
+		%Group "Platform"
+		{
+			%File "Source/Platform/*"
+			{
+				Compile.Disabled true
+				{
+					!PlatformFamily PlatformFamilyFromFile
+				}
+			}
+			%File "Source/Platform/*.mm"
+			{
+				Compile
+				{
+					Disabled true
+					{
+						!PlatformFamily PlatformFamilyFromFile
+					}
+				}
+			}
+		}
+	}
+	%Dependency "Lib_Malterlib_Concurrency"
+	{
+		Dependency.Indirect true
+	}
+	%Dependency "Virtualization"
+	{
+		!!PlatformIsDarwin true
+
+		Dependency
+		{
+			Type "Framework"
+			Indirect true
+		}
+	}
+}
+
+Property
+{
+	MalterlibLibrary_Virtualization: bool = MalterlibLibrary_All
+	MalterlibSubLibraries =+ "Virtualization"
+	{
+		!!MalterlibLibrary_Virtualization true
+	}
+	MalterlibIncludeRoots =+ "Include"->MakeAbsolute()
+	{
+		!!MalterlibLibrary_Virtualization true
+	}
+}
+
+%Group "{Test}/{Malterlib_Virtualization}"
+{
+	Property
+	{
+		// Virtualization.framework requires the com.apple.security.virtualization entitlement on the test executable.
+		MalterlibSignMacOSEntitlements "Resources/macOS/Virtualization.entitlements"->MakeAbsolute()
+		{
+			!!PlatformIsDarwin true
+		}
+	}
+}
+
+Property
+{
+	!!MalterlibEnableInternalTests true
+
+	MalterlibTests =+ "Malterlib_Virtualization"
+	MalterlibTestFiles_Malterlib_Virtualization: [type(CEntity)] = ["Test/*"->MakeAbsolute()]
+	MalterlibTestExtraGroups_Malterlib_Virtualization: [string] = ["{Test}/{Malterlib_Virtualization}"]
+}

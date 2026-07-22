@@ -1,0 +1,86 @@
+# Copyright © Unbroken AB
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+root = true
+
+[*]
+indent_style = tab
+indent_size = 4
+tab_width = 4
+max_line_length = 190
+
+# Use the Malterlib formatter for C, C++, Objective-C and Objective-C++ sources.
+[*.{c,cc,cpp,cxx,h,hh,hpp,hxx,inl,m,mm}]
+malterlib_format = malterlib
+
+# Public headers need a separate rule because their filenames have no extension.
+[Include/**]
+malterlib_format = malterlib
+
+# Exclude .MRepo files because they contain JSON. The build system generates the state files.
+[*.{MBuildSystem,MConfig,MGeneratorSettings,MHeader,MInclude,MLBuildOptions,MOptionalHeader,MSettings,MTarget,MWorkspace}]
+malterlib_format = malterlib-buildsystem
+
+# Markdown and Doxygen tables and prose may need long lines.
+[*.{md,dox}]
+max_line_length = unset
+
+# YAML indentation must use spaces, including clang configuration files.
+[{*.yaml,*.yml,.clangd,.clang-format,.clang-tidy,.malterlib-format}]
+indent_style = space
+indent_size = 2
+tab_width = 2
+
+# Leave generated CMake caches alone. Windows also uses the shorter directory name IC.
+[**/{ImportCache,IC}/**]
+malterlib_format = unset
+indent_style = unset
+indent_size = unset
+tab_width = unset
+max_line_length = unset
+
+# Use tabs in cached build headers but keep the line length unrestricted.
+[**/{ImportCache,IC}/**.MHeader]
+indent_style = tab
+indent_size = 4
+tab_width = 4
+
+# Canonical license texts retain their original formatting.
+[**/LICENSES/**]
+malterlib_format = unset
+indent_style = unset
+indent_size = unset
+tab_width = unset
+max_line_length = unset
+
+# Preserve the formatting of license notices alongside the source files.
+[{LICENSE,LICENSE.*,COPYING,COPYING.*}]
+malterlib_format = unset
+indent_style = unset
+indent_size = unset
+tab_width = unset
+max_line_length = unset
+
+# Patch context and prefixes must be preserved exactly.
+[*.{patch,diff}]
+malterlib_format = unset
+indent_style = unset
+indent_size = unset
+tab_width = unset
+max_line_length = unset
+
+# npm writes dependency lockfiles using its own formatting.
+[package-lock.json]
+malterlib_format = unset
+indent_style = unset
+indent_size = unset
+tab_width = unset
+max_line_length = unset
+
+# Generated license metadata retains the generator's formatting.
+[REUSE.toml]
+malterlib_format = unset
+indent_style = unset
+indent_size = unset
+tab_width = unset
+max_line_length = unset
