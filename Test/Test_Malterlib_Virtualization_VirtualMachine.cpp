@@ -4,14 +4,20 @@
 #include <Mib/Virtualization/VirtualMachine>
 #include <Mib/Atomic/Atomic>
 #include <Mib/Concurrency/AsyncDestroy>
+#include <Mib/Concurrency/LogError>
 #include <Mib/File/File>
+#include <Mib/Process/ProcessLaunchActor>
 
 #ifdef DPlatformFamily_macOS
 #	include <sys/sysctl.h>
+#	include <sys/stat.h>
+#	include <fcntl.h>
+#	include <unistd.h>
 #endif
 
 using namespace NMib;
 using namespace NMib::NConcurrency;
+using namespace NMib::NContainer;
 using namespace NMib::NFile;
 using namespace NMib::NStorage;
 using namespace NMib::NStr;
@@ -70,6 +76,386 @@ namespace NTestVirtualizationVM
 		return bHypervisorSupport != 0;
 	}
 #endif
+
+	// Accepts one or two hex digits per octet, since the DHCP leases file omits leading zeros
+	bool fg_ParseMACOctets(ch8 const *_pStr, umint _Len, uint8 (&o_Octets)[6])
+	{
+		umint iOctet = 0;
+		umint iChar = 0;
+		while (iOctet < 6)
+		{
+			uint32 Value = 0;
+			umint nDigits = 0;
+			for (; iChar < _Len && nDigits < 2; ++iChar, ++nDigits)
+			{
+				ch8 Char = _pStr[iChar];
+				if (Char >= '0' && Char <= '9')
+					Value = Value * 16 + umint(Char - '0');
+				else if (Char >= 'a' && Char <= 'f')
+					Value = Value * 16 + umint(Char - 'a' + 10);
+				else if (Char >= 'A' && Char <= 'F')
+					Value = Value * 16 + umint(Char - 'A' + 10);
+				else
+					break;
+			}
+
+			if (!nDigits)
+				return false;
+
+			o_Octets[iOctet++] = uint8(Value);
+
+			if (iOctet < 6)
+			{
+				if (iChar >= _Len || _pStr[iChar] != ':')
+					return false;
+				++iChar;
+			}
+		}
+
+		return iOctet == 6 && iChar == _Len;
+	}
+
+	CStr fg_FindDHCPLease(CStr const &_MACAddress)
+	{
+		uint8 TargetOctets[6];
+		if (!fg_ParseMACOctets(_MACAddress.f_GetStr(), _MACAddress.f_GetLen(), TargetOctets))
+			return {};
+
+		CStr const LeasesPath = "/var/db/dhcpd_leases";
+		if (!CFile::fs_FileExists(LeasesPath))
+			return {};
+
+		CStr Contents = CFile::fs_ReadStringFromFile(LeasesPath);
+
+		ch8 const *pContents = Contents.f_GetStr();
+		umint Len = Contents.f_GetLen();
+
+		CStr EntryIP;
+		umint iLineStart = 0;
+		for (umint iChar = 0; iChar <= Len; ++iChar)
+		{
+			if (iChar < Len && pContents[iChar] != '\n')
+				continue;
+
+			umint iStart = iLineStart;
+			umint iEnd = iChar;
+			iLineStart = iChar + 1;
+
+			while (iStart < iEnd && (pContents[iStart] == ' ' || pContents[iStart] == '\t'))
+				++iStart;
+			while (iEnd > iStart && (pContents[iEnd - 1] == ' ' || pContents[iEnd - 1] == '\r'))
+				--iEnd;
+
+			CStr Line = Contents.f_Extract(iStart, iEnd - iStart);
+
+			if (Line == "{")
+			{
+				EntryIP = {};
+				continue;
+			}
+
+			if (Line.f_StartsWith("ip_address="))
+			{
+				EntryIP = Line.f_Extract(11, Line.f_GetLen() - 11);
+				continue;
+			}
+
+			if (Line.f_StartsWith("hw_address=1,"))
+			{
+				CStr EntryMAC = Line.f_Extract(13, Line.f_GetLen() - 13);
+
+				uint8 EntryOctets[6];
+				if (!fg_ParseMACOctets(EntryMAC.f_GetStr(), EntryMAC.f_GetLen(), EntryOctets))
+					continue;
+
+				bool bMatch = true;
+				for (umint iOctet = 0; iOctet < 6; ++iOctet)
+				{
+					if (EntryOctets[iOctet] != TargetOctets[iOctet])
+						bMatch = false;
+				}
+
+				if (bMatch && !EntryIP.f_IsEmpty())
+					return EntryIP;
+			}
+		}
+
+		return {};
+	}
+
+	// The guest controls the final path component. Open it without following a symlink and read only a bounded prefix of a regular file.
+	// On failure, return a description in place of the file contents.
+	CStr fg_ReadGuestWrittenFile(CStr const &_Path)
+	{
+#ifdef DPlatformFamily_macOS
+		int File = open(_Path.f_GetStr(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+		if (File < 0)
+			return "<failed to open: {}>"_f << strerror(errno);
+
+		auto CloseFile = g_OnScopeExit / [&]
+			{
+				if (close(File) != 0)
+					DMibConErrOut("Failed to close {}: {}\n", _Path, strerror(errno));
+			}
+		;
+
+		struct stat FileStat = {};
+		if (fstat(File, &FileStat) != 0)
+			return "<failed to stat: {}>"_f << strerror(errno);
+
+		if (!S_ISREG(FileStat.st_mode))
+			return "<not a regular file>";
+
+		ch8 Buffer[4096];
+		ssize_t nRead = read(File, Buffer, sizeof(Buffer));
+		if (nRead < 0)
+			return "<failed to read: {}>"_f << strerror(errno);
+
+		return CStr(Buffer, umint(nRead));
+#else
+		return "<not supported on this platform>";
+#endif
+	}
+
+	struct CGuestSSHOutputCaptureActor : public NProcess::CProcessLaunchActor
+	{
+		struct CState
+		{
+			static constexpr umint mc_MaxOutputSize = 1024 * 1024; // Caps the guest-controlled SSH output accumulated in m_Output.
+
+			NThread::CMutual m_Lock;
+			CStr m_Output;
+		};
+
+		CGuestSSHOutputCaptureActor(NStorage::TCSharedPointer<CState> const &_pState);
+
+	protected:
+		bool fp_WillFilterOutput() override;
+		void fp_FilterOutput(NProcess::EProcessLaunchOutputType _OutputType, CStr &o_Output) override;
+
+	private:
+		NStorage::TCSharedPointer<CState> mp_pState;
+	};
+
+	CGuestSSHOutputCaptureActor::CGuestSSHOutputCaptureActor(NStorage::TCSharedPointer<CState> const &_pState)
+		: mp_pState(_pState)
+	{
+	}
+
+	bool CGuestSSHOutputCaptureActor::fp_WillFilterOutput()
+	{
+		return true;
+	}
+
+	void CGuestSSHOutputCaptureActor::fp_FilterOutput(NProcess::EProcessLaunchOutputType _OutputType, CStr &o_Output)
+	{
+		{
+			DMibLock(mp_pState->m_Lock);
+			umint OutputLength = mp_pState->m_Output.f_GetLen();
+			if (OutputLength < CState::mc_MaxOutputSize)
+				mp_pState->m_Output += o_Output.f_Extract(0, fg_Min(o_Output.f_GetLen(), CState::mc_MaxOutputSize - OutputLength));
+		}
+
+		o_Output.f_Clear();
+	}
+
+	struct CGuestSSHResult
+	{
+		uint32 m_ExitCode = 0;
+		CStr m_Output;
+	};
+
+	struct CGuestSSHCallbackActor : public CActor
+	{
+	};
+
+	TCFuture<CGuestSSHResult> fg_RunGuestSSH(TCActor<CActor> _CallbackActor, CStr _Target, CStr _Password, CStr _RemoteCommand, CStrIO _StdInData, fp64 _Timeout)
+	{
+		CStr AskPassPath = CFile::fs_GetProgramDirectory() / "TestVirtualization_AskPass.sh";
+		{
+			auto BlockingActorCheckout = fg_BlockingActor();
+
+			co_await
+				(
+					g_Dispatch(BlockingActorCheckout)
+					/ [AskPassPath]()
+					{
+						CFile::fs_WriteStringToFile
+							(
+								AskPassPath
+								, "#!/bin/sh\n"
+								"printf '%s\\n' \"$MALTERLIB_TEST_SSH_PASSWORD\"\n"
+								, false
+								, EFileAttrib_Executable
+							)
+						;
+					}
+					% "Failed to write the SSH ask pass helper"
+				)
+			;
+		}
+
+		TCVector<CStr> Arguments = fg_CreateVector<CStr>
+			(
+				"-o"
+				, "StrictHostKeyChecking=no"
+				, "-o"
+				, "UserKnownHostsFile=/dev/null"
+				, "-o"
+				, "GlobalKnownHostsFile=/dev/null"
+				, "-o"
+				, "ConnectTimeout=10"
+				, "-o"
+				, "NumberOfPasswordPrompts=1"
+				, "-o"
+				, "LogLevel=ERROR"
+				// SSH must forbid agent and display forwarding even if the user's SSH configuration enables them.
+				, "-o"
+				, "ForwardAgent=no"
+				, "-o"
+				, "ForwardX11=no"
+				, "-o"
+				, "ClearAllForwardings=yes"
+				, _Target
+				, _RemoteCommand
+			)
+		;
+
+		NStorage::TCSharedPointer<CGuestSSHOutputCaptureActor::CState> pOutputState = fg_Construct();
+
+		TCPromiseFuturePair<void> LaunchedPromise;
+		TCPromiseFuturePair<uint32> ExitPromise;
+
+		NProcess::CProcessLaunchActor::CLaunch Launch = NProcess::CProcessLaunchParams::fs_LaunchExecutable
+			(
+				"/usr/bin/ssh"
+				, Arguments
+				, CFile::fs_GetProgramDirectory()
+				, [Launched = LaunchedPromise.m_Promise, Exited = ExitPromise.m_Promise](NProcess::CProcessLaunchStateChangeVariant const &_State, fp64 _TimeSinceStart)
+				{
+					switch (_State.f_GetTypeID())
+					{
+					case NProcess::EProcessLaunchState_Launched:
+						if (!Launched.f_IsSet())
+							Launched.f_SetResult();
+						break;
+					case NProcess::EProcessLaunchState_LaunchFailed:
+						{
+							auto &LaunchError = _State.f_Get<NProcess::EProcessLaunchState_LaunchFailed>();
+
+							auto pException = DMibErrorInstance("Failed to launch SSH: {}"_f << LaunchError).f_ExceptionPointer();
+							if (!Launched.f_IsSet())
+								Launched.f_SetException(pException);
+							if (!Exited.f_IsSet())
+								Exited.f_SetException(pException);
+						}
+						break;
+					case NProcess::EProcessLaunchState_Exited:
+						{
+							uint32 ExitCode = _State.f_Get<NProcess::EProcessLaunchState_Exited>();
+
+							if (!Launched.f_IsSet())
+								Launched.f_SetResult();
+							if (!Exited.f_IsSet())
+								Exited.f_SetResult(ExitCode);
+						}
+						break;
+					}
+				}
+			)
+		;
+
+		// Line buffering can retain an arbitrarily long unterminated guest line before the capture limit is applied.
+		Launch.m_bWholeLineOutput = false;
+
+		auto &LaunchParams = Launch.m_Params;
+		LaunchParams.m_Environment["SSH_ASKPASS"] = AskPassPath;
+		LaunchParams.m_Environment["SSH_ASKPASS_REQUIRE"] = "force";
+		LaunchParams.m_Environment["DISPLAY"] = ":0";
+		LaunchParams.m_Environment["MALTERLIB_TEST_SSH_PASSWORD"] = _Password;
+		LaunchParams.m_bMergeEnvironment = true;
+
+		TCActor<NProcess::CProcessLaunchActor> LaunchActor = fg_ConstructActor<CGuestSSHOutputCaptureActor>(pOutputState);
+
+		auto LaunchSubscription = co_await fg_TempCopy(LaunchActor)(&NProcess::CProcessLaunchActor::f_Launch, Launch, _CallbackActor).f_Wrap();
+		if (!LaunchSubscription)
+		{
+			co_await fg_Move(LaunchActor).f_Destroy().f_Wrap() > fg_LogWarning("Malterlib/Virtualization", "Failed to destroy the SSH launch actor");
+			co_return LaunchSubscription.f_GetException();
+		}
+
+		// The POSIX launcher drops input sent before it creates the child’s stdin pipe.
+		auto LaunchedResult = co_await fg_Move(LaunchedPromise.m_Future).f_Timeout(30.0, "Timed out waiting for SSH to launch").f_Wrap();
+
+		if (LaunchedResult && !_StdInData.f_IsEmpty())
+		{
+			co_await fg_TempCopy(LaunchActor)(&NProcess::CProcessLaunchActor::f_SendStdIn, fg_Move(_StdInData)).f_Wrap()
+				> fg_LogWarning("Malterlib/Virtualization", "Failed to send SSH input")
+			;
+		}
+		if (LaunchedResult)
+			co_await fg_TempCopy(LaunchActor)(&NProcess::CProcessLaunchActor::f_CloseStdIn).f_Wrap() > fg_LogWarning("Malterlib/Virtualization", "Failed to close SSH input");
+
+		auto ExitResult = co_await fg_Move(ExitPromise.m_Future).f_Timeout(_Timeout, "Timed out waiting for the SSH command").f_Wrap();
+
+		co_await fg_Move(LaunchActor).f_Destroy().f_Wrap() > fg_LogWarning("Malterlib/Virtualization", "Failed to destroy the SSH launch actor");
+
+		if (!LaunchedResult)
+			co_return LaunchedResult.f_GetException();
+
+		if (!ExitResult)
+			co_return ExitResult.f_GetException();
+
+		CGuestSSHResult Result;
+		Result.m_ExitCode = *ExitResult;
+
+		{
+			DMibLock(pOutputState->m_Lock);
+			Result.m_Output = fg_Move(pOutputState->m_Output);
+		}
+
+		co_return Result;
+	}
+
+	// Returns SSH output even for a nonzero exit status. Returns an empty string if fg_RunGuestSSH fails.
+	TCFuture<CStr> fg_RunOwnershipExperiment(TCActor<CActor> _CallbackActor, CStr _Target, CStr _Password, bool _bAsRoot, CStr _Description, CStr _Command)
+	{
+		CStrIO PasswordInput;
+		CStr RemoteCommand = _Command;
+
+		if (_bAsRoot)
+		{
+			PasswordInput += _Password;
+			PasswordInput += "\n";
+			RemoteCommand = fg_Format("sudo -S -p '' sh -c '{}'", _Command);
+		}
+
+		auto Result = co_await fg_RunGuestSSH(fg_Move(_CallbackActor), fg_Move(_Target), fg_Move(_Password), fg_Move(RemoteCommand), fg_Move(PasswordInput), 60.0).f_Wrap();
+
+		if (!Result)
+		{
+			DMibConOut("SharedFolderOwnership [{}] failed: {}\n", _Description, Result.f_GetExceptionStr());
+			co_return {};
+		}
+
+		DMibConOut("SharedFolderOwnership [{}] exit {}: {}\n", _Description, Result->m_ExitCode, CStr(Result->m_Output.f_Trim()));
+
+		co_return Result->m_Output;
+	}
+
+	// Without a successful mount, the probe would operate on the guest’s local mount-point directory.
+	TCFuture<void> fg_RunShareOwnershipExperiment(TCActor<CActor> _CallbackActor, CStr _Target, CStr _Password, bool _bShareMounted, bool _bAsRoot, CStr _Description, CStr _Command)
+	{
+		if (!_bShareMounted)
+		{
+			DMibConOut("SharedFolderOwnership [{}] skipped: the share is not mounted\n", _Description);
+			co_return {};
+		}
+
+		co_await fg_RunOwnershipExperiment(fg_Move(_CallbackActor), fg_Move(_Target), fg_Move(_Password), _bAsRoot, fg_Move(_Description), fg_Move(_Command));
+
+		co_return {};
+	}
 }
 
 using namespace NTestVirtualizationVM;
@@ -521,6 +907,382 @@ void CVirtualization_VirtualMachine_Tests::f_DoTests()
 
 			State = co_await Machine(&CVirtualMachineActor::f_GetState).f_Timeout(g_Timeout, "Timed out getting the guest state");
 			DMibExpect(State, ==, EVirtualMachineState_Stopped);
+		}
+
+		co_return {};
+	};
+
+	DMibTestSuite("Shared Folder Ownership") -> TCFuture<void>
+	{
+		// Provisioning needs macOS 27 on the host and the guest, while the install suite's restore image can be older
+		CStr RestoreImage = fg_GetSys()->f_GetEnvironmentVariable("MalterlibTestMacOSProvisioningRestoreImage");
+		if (RestoreImage.f_IsEmpty())
+			co_return {};
+
+		if (!fg_IsVirtualizationBackendAvailable(EVirtualizationBackend_MacOSVirtualization))
+			co_return {};
+
+		CStr const User = "mibtest";
+		CStr const Password = "mibtestpw1";
+		CStr const MACAddress = "0a:6d:69:62:74:01";
+
+		CStr BundleDirectory = CFile::fs_GetProgramDirectory() / "TestVirtualization_SharedFolderGuest";
+
+		// An install cut short by the process exiting can leave a full size disk image, so only this marker shows that the install completed.
+		// It names the restore image the guest was installed from, so that selecting another image installs that one
+		CStr InstalledMarker = BundleDirectory / "TestInstallComplete";
+
+		struct CCachedGuest
+		{
+			CStr m_RestoreImageIdentity;
+			bool m_bInstalled = false;
+		};
+
+		CCachedGuest CachedGuest;
+		{
+			auto BlockingActorCheckout = fg_BlockingActor();
+
+			CachedGuest = co_await
+				(
+					g_Dispatch(BlockingActorCheckout) / [BundleDirectory, InstalledMarker, RestoreImage]() -> CCachedGuest
+					{
+						CCachedGuest Result;
+						Result.m_RestoreImageIdentity
+							= "{}\n{}\n{}"_f
+							<< CFile::fs_GetExpandedPath(RestoreImage)
+							<< CFile::fs_GetFileSize(RestoreImage)
+							<< NTime::CTimeConvert(CFile::fs_GetWriteTime(RestoreImage)).f_UnixSeconds()
+						;
+						Result.m_bInstalled = CFile::fs_FileExists(InstalledMarker) && CFile::fs_ReadStringFromFile(InstalledMarker, true) == Result.m_RestoreImageIdentity;
+
+						if (!Result.m_bInstalled && CFile::fs_FileExists(BundleDirectory, EFileAttrib_Directory))
+							CFile::fs_DeleteDirectoryRecursive(BundleDirectory, true);
+
+						return Result;
+					}
+				)
+			;
+		}
+
+		if (!CachedGuest.m_bInstalled)
+		{
+			DMibTestPath("Install");
+
+			CMacOSVMImageCreateParams Params;
+			Params.m_BundleDirectory = BundleDirectory;
+			Params.m_RestoreImagePath = RestoreImage;
+			Params.m_DiskSizeGB = 48;
+
+			co_await fg_CreateMacOSVMImage(fg_Move(Params)).f_Timeout(g_InstallTimeout, "Timed out installing the guest");
+
+			auto BlockingActorCheckout = fg_BlockingActor();
+
+			co_await
+				(
+					g_Dispatch(BlockingActorCheckout) / [InstalledMarker, RestoreImageIdentity = CachedGuest.m_RestoreImageIdentity]()
+					{
+						CFile::fs_WriteStringToFile(InstalledMarker, RestoreImageIdentity, false);
+					}
+				)
+			;
+		}
+
+		CStr ShareA = CFile::fs_GetProgramDirectory() / "TestVirtualization_ShareA";
+		CStr ShareB = CFile::fs_GetProgramDirectory() / "TestVirtualization_ShareB";
+		{
+			auto BlockingActorCheckout = fg_BlockingActor();
+
+			co_await
+				(
+					g_Dispatch(BlockingActorCheckout) / [ShareA, ShareB]()
+					{
+						// Clear guest-created entries between runs so stale files cannot determine the probe results. Leave write protection alone because
+						// changing it on a guest-controlled symlink can affect the target.
+						for (auto &Share : {ShareA, ShareB})
+						{
+							if (CFile::fs_FileExists(Share, EFileAttrib_Directory))
+								CFile::fs_DeleteDirectoryRecursive(Share);
+						}
+
+						CFile::fs_CreateDirectory(ShareA);
+						CFile::fs_CreateDirectory(ShareB);
+						CFile::fs_WriteStringToFile(ShareA / "marker.txt", "share-a", false);
+						CFile::fs_WriteStringToFile(ShareB / "marker.txt", "share-b", false);
+					}
+				)
+			;
+		}
+
+		CVirtualMachineConfig Config;
+		Config.m_BundleDirectory = BundleDirectory;
+		Config.m_MACAddress = MACAddress;
+		Config.m_SharedFolders["MibShareA"] = ShareA;
+		Config.m_SharedFolders["MibShareB"] = ShareB;
+
+		Config.m_bGraphics = true;
+
+		Config.m_Provisioning.m_Username = User;
+		Config.m_Provisioning.m_Password = Password;
+		Config.m_Provisioning.m_bAutoLogin = true;
+		Config.m_Provisioning.m_bEnableRemoteLogin = true;
+
+		TCActor<CVirtualMachineActor> Machine = fg_CreateVirtualMachine(EVirtualizationBackend_MacOSVirtualization, fg_Move(Config));
+		auto MachineDestroy = co_await fg_AsyncDestroy(Machine);
+
+		TCActor<CActor> CallbackActor = fg_ConstructActor<CGuestSSHCallbackActor>();
+		auto CallbackDestroy = co_await fg_AsyncDestroy(CallbackActor);
+
+		{
+			DMibTestPath("Boot");
+
+			co_await fg_StartRetryingAuxiliaryStorageLock(Machine, 600.0 * NMib::NTest::gc_TimeoutMultiplier);
+		}
+
+		CStr Target;
+
+		{
+			DMibTestPath("Reach Guest");
+
+			// The first boot provisions the guest before SSH accepts connections
+			bool bReady = false;
+			for (umint Attempt = 0; Attempt < 240 && !bReady; ++Attempt)
+			{
+				if (Attempt)
+					co_await fg_Timeout(5.0);
+
+				CStr GuestIP;
+				{
+					auto BlockingActorCheckout = fg_BlockingActor();
+
+					GuestIP = co_await
+						(
+							g_Dispatch(BlockingActorCheckout) / [MACAddress]()
+							{
+								return fg_FindDHCPLease(MACAddress);
+							}
+						)
+					;
+				}
+
+				if (GuestIP.f_IsEmpty())
+					continue;
+
+				Target = fg_Format("{}@{}", User, GuestIP);
+
+				auto Result = co_await fg_RunGuestSSH(CallbackActor, Target, Password, "echo MibReady", {}, 30.0).f_Wrap();
+				if (Result && Result->m_ExitCode == 0 && Result->m_Output.f_Find("MibReady") >= 0)
+					bReady = true;
+			}
+
+			DMibExpectTrue(bReady);
+			if (!bReady)
+				co_return {};
+		}
+
+		{
+			DMibTestPath("Console Login");
+
+			// SSH can accept connections before automatic login assigns the provisioned user to the console.
+			bool bConsoleUser = false;
+			for (umint Attempt = 0; Attempt < 120 && !bConsoleUser; ++Attempt)
+			{
+				if (Attempt)
+					co_await fg_Timeout(5.0);
+
+				auto Result = co_await fg_RunGuestSSH(CallbackActor, Target, Password, "stat -f %Su /dev/console", {}, 30.0).f_Wrap();
+				if (Result && Result->m_ExitCode == 0 && CStr(Result->m_Output.f_Trim()) == User)
+					bConsoleUser = true;
+			}
+
+			DMibExpectTrue(bConsoleUser);
+			if (!bConsoleUser)
+				co_return {};
+		}
+
+		{
+			DMibTestPath("Ownership Matrix");
+
+			CStr MountAOutput = co_await fg_RunOwnershipExperiment
+				(
+					CallbackActor
+					, Target
+					, Password
+					, true
+					, "root mounts share A"
+					, "umount /opt/mibta 2>/dev/null; mkdir -p /opt/mibta; /sbin/mount_virtiofs MibShareA /opt/mibta; echo MOUNT_ROOT=$?"
+				)
+			;
+			bool bShareAMounted = MountAOutput.f_Find("MOUNT_ROOT=0") >= 0;
+
+			co_await fg_RunShareOwnershipExperiment
+				(
+					CallbackActor
+					, Target
+					, Password
+					, bShareAMounted
+					, true
+					, "root access to root mount"
+					, "ls /opt/mibta >/dev/null 2>&1; echo ROOT_LS=$?; cat /opt/mibta/marker.txt 2>/dev/null; echo ROOT_READ=$?"
+				)
+			;
+			co_await fg_RunShareOwnershipExperiment
+				(
+					CallbackActor
+					, Target
+					, Password
+					, bShareAMounted
+					, false
+					, "console user access to root mount"
+					, "ls /opt/mibta >/dev/null 2>&1; echo CONSOLE_LS=$?; cat /opt/mibta/marker.txt 2>/dev/null; echo CONSOLE_READ=$?"
+				)
+			;
+			co_await fg_RunOwnershipExperiment
+				(
+					CallbackActor
+					, Target
+					, Password
+					, true
+					, "create second user"
+					, "sysadminctl -addUser mibuser2 -password mibpw2 >/dev/null 2>&1; echo ADDUSER=$?; id mibuser2; echo ID=$?"
+				)
+			;
+			CStr MountBOutput = co_await fg_RunOwnershipExperiment
+				(
+					CallbackActor
+					, Target
+					, Password
+					, true
+					, "second user without a console session mounts share B"
+					, "umount /opt/mibtb 2>/dev/null; mkdir -p /opt/mibtb; chown mibuser2 /opt/mibtb; sudo -u mibuser2 /sbin/mount_virtiofs MibShareB /opt/mibtb; echo MOUNT_USER=$?"
+				)
+			;
+			bool bShareBMounted = MountBOutput.f_Find("MOUNT_USER=0") >= 0;
+
+			co_await fg_RunShareOwnershipExperiment
+				(
+					CallbackActor
+					, Target
+					, Password
+					, bShareBMounted
+					, true
+					, "second user access to own mount"
+					, "sudo -u mibuser2 ls /opt/mibtb >/dev/null 2>&1; echo OWNER_LS=$?; sudo -u mibuser2 cat /opt/mibtb/marker.txt 2>/dev/null; echo OWNER_READ=$?"
+				)
+			;
+			co_await fg_RunShareOwnershipExperiment
+				(
+					CallbackActor
+					, Target
+					, Password
+					, bShareBMounted
+					, false
+					, "console user access to second user mount"
+					, "ls /opt/mibtb >/dev/null 2>&1; echo CONSOLE_B_LS=$?"
+				)
+			;
+			co_await fg_RunShareOwnershipExperiment
+				(
+					CallbackActor
+					, Target
+					, Password
+					, bShareBMounted
+					, true
+					, "root access to second user mount"
+					, "ls /opt/mibtb >/dev/null 2>&1; echo ROOT_B_LS=$?"
+				)
+			;
+			co_await fg_RunShareOwnershipExperiment
+				(
+					CallbackActor
+					, Target
+					, Password
+					, bShareBMounted
+					, true
+					, "second user write to own mount"
+					, "sudo -u mibuser2 sh -c \"echo from-mibuser2 > /opt/mibtb/write-test.txt\"; echo OWNER_WRITE=$?"
+				)
+			;
+			co_await fg_RunShareOwnershipExperiment
+				(
+					CallbackActor
+					, Target
+					, Password
+					, bShareAMounted
+					, true
+					, "root write to root mount"
+					, "mkdir /opt/mibta/root-dir 2>/dev/null; echo ROOT_MKDIR=$?; echo from-root > /opt/mibta/root-write.txt 2>/dev/null; echo ROOT_WRITE=$?"
+				)
+			;
+			co_await fg_RunShareOwnershipExperiment
+				(
+					CallbackActor
+					, Target
+					, Password
+					, bShareAMounted
+					, false
+					, "console user write to root mount"
+					, "mkdir /opt/mibta/console-dir 2>/dev/null; echo CONSOLE_MKDIR=$?; echo from-console > /opt/mibta/console-write.txt 2>/dev/null; echo CONSOLE_WRITE=$?"
+				)
+			;
+			co_await fg_RunShareOwnershipExperiment
+				(
+					CallbackActor
+					, Target
+					, Password
+					, bShareBMounted
+					, true
+					, "root write to second user mount"
+					, "mkdir /opt/mibtb/root-dir 2>/dev/null; echo ROOT_B_MKDIR=$?; echo from-root > /opt/mibtb/root-write.txt 2>/dev/null; echo ROOT_B_WRITE=$?"
+				)
+			;
+			co_await fg_RunShareOwnershipExperiment
+				(
+					CallbackActor
+					, Target
+					, Password
+					, bShareBMounted
+					, false
+					, "console user write to second user mount"
+					, "mkdir /opt/mibtb/console-dir 2>/dev/null; echo CONSOLE_B_MKDIR=$?; echo from-console > /opt/mibtb/console-write.txt 2>/dev/null; echo CONSOLE_B_WRITE=$?"
+				)
+			;
+			co_await fg_RunShareOwnershipExperiment
+				(
+					CallbackActor
+					, Target
+					, Password
+					, bShareBMounted
+					, true
+					, "second user mkdir in own mount"
+					, "sudo -u mibuser2 mkdir /opt/mibtb/owner-dir 2>/dev/null; echo OWNER_MKDIR=$?"
+				)
+			;
+		}
+
+		{
+			DMibTestPath("Host Side Written File");
+
+			CStr WriteTest;
+			{
+				auto BlockingActorCheckout = fg_BlockingActor();
+
+				WriteTest = co_await
+					(
+						g_Dispatch(BlockingActorCheckout) / [ShareB]() -> CStr
+						{
+							return fg_ReadGuestWrittenFile(ShareB / "write-test.txt");
+						}
+					)
+				;
+			}
+
+			DMibConOut("SharedFolderOwnership [host sees write-test.txt]: '{}'\n", CStr(WriteTest.f_Trim()));
+		}
+
+		{
+			DMibTestPath("Stop");
+
+			co_await Machine(&CVirtualMachineActor::f_Stop).f_Timeout(120.0 * NMib::NTest::gc_TimeoutMultiplier, "Timed out stopping the guest");
 		}
 
 		co_return {};
