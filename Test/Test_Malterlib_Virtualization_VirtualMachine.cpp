@@ -455,6 +455,103 @@ void CVirtualization_VirtualMachine_Tests::f_DoTests()
 		}
 
 		{
+			DMibTestPath("Oversized Data Disk");
+
+			CStr DataDiskPath = BundleDirectory / "OversizedData.img";
+
+			CVirtualMachineConfig Config;
+			Config.m_BundleDirectory = BundleDirectory;
+			auto &DataDisk = Config.m_DataDisks.f_Insert();
+			DataDisk.m_ImagePath = DataDiskPath;
+			DataDisk.m_SizeGB = (uint64(1) << 34) + 1; // Unchecked conversion to bytes would wrap to 1 GiB.
+
+			TCActor<CVirtualMachineActor> Machine = fg_CreateVirtualMachine(EVirtualizationBackend_MacOSVirtualization, fg_Move(Config));
+			auto AsyncDestroy = co_await fg_AsyncDestroy(Machine);
+
+			auto Result = co_await Machine(&CVirtualMachineActor::f_Start).f_Timeout(g_Timeout, "Timed out starting the machine").f_Wrap();
+			DMibExpectFalse((bool)Result);
+			DMibExpectFalse(CFile::fs_FileExists(DataDiskPath));
+		}
+
+		{
+			DMibTestPath("Oversized Later Data Disk Creates No Image");
+
+			CStr FirstDataDiskPath = BundleDirectory / "ValidBeforeOversizedData.img";
+			CStr SecondDataDiskPath = BundleDirectory / "OversizedAfterValidData.img";
+
+			CVirtualMachineConfig Config;
+			Config.m_BundleDirectory = BundleDirectory;
+			{
+				auto &DataDisk = Config.m_DataDisks.f_Insert();
+				DataDisk.m_ImagePath = FirstDataDiskPath;
+				DataDisk.m_SizeGB = 1;
+			}
+			{
+				auto &DataDisk = Config.m_DataDisks.f_Insert();
+				DataDisk.m_ImagePath = SecondDataDiskPath;
+				DataDisk.m_SizeGB = (uint64(1) << 34) + 1;
+			}
+
+			TCActor<CVirtualMachineActor> Machine = fg_CreateVirtualMachine(EVirtualizationBackend_MacOSVirtualization, fg_Move(Config));
+			auto AsyncDestroy = co_await fg_AsyncDestroy(Machine);
+
+			auto Result = co_await Machine(&CVirtualMachineActor::f_Start).f_Timeout(g_Timeout, "Timed out starting the machine").f_Wrap();
+			DMibExpect(Result.f_GetExceptionStr().f_Find("is too large"), >=, 0);
+			DMibExpectFalse(CFile::fs_FileExists(FirstDataDiskPath));
+			DMibExpectFalse(CFile::fs_FileExists(SecondDataDiskPath));
+		}
+
+		{
+			DMibTestPath("Rejected Configuration Removes Created Image");
+
+			CStr DataDiskPath = BundleDirectory / "RejectedConfigurationData.img";
+			CStr ExistingDataDiskPath = BundleDirectory / "ExistingData.img";
+			{
+				CFile ExistingDataDisk;
+				ExistingDataDisk.f_Open(ExistingDataDiskPath, EFileOpen_Write | EFileOpen_ShareAll);
+				ExistingDataDisk.f_SetLength(1024 * 1024 * 1024);
+			}
+
+			CVirtualMachineConfig Config;
+			Config.m_BundleDirectory = BundleDirectory;
+			Config.m_MACAddress = "Invalid";
+			Config.m_DataDisks.f_Insert().m_ImagePath = ExistingDataDiskPath;
+			{
+				auto &DataDisk = Config.m_DataDisks.f_Insert();
+				DataDisk.m_ImagePath = DataDiskPath;
+				DataDisk.m_SizeGB = 1;
+			}
+
+			TCActor<CVirtualMachineActor> Machine = fg_CreateVirtualMachine(EVirtualizationBackend_MacOSVirtualization, fg_Move(Config));
+			auto AsyncDestroy = co_await fg_AsyncDestroy(Machine);
+
+			auto Result = co_await Machine(&CVirtualMachineActor::f_Start).f_Timeout(g_Timeout, "Timed out starting the machine").f_Wrap();
+			DMibExpect(Result.f_GetExceptionStr().f_Find("Invalid MAC address"), >=, 0);
+			DMibExpectFalse(CFile::fs_FileExists(DataDiskPath));
+			DMibExpectTrue(CFile::fs_FileExists(ExistingDataDiskPath));
+		}
+
+		{
+			DMibTestPath("Invalid Device Identifier Creates No Image");
+
+			CStr DataDiskPath = BundleDirectory / "InvalidIdentifierData.img";
+
+			CVirtualMachineConfig Config;
+			Config.m_BundleDirectory = BundleDirectory;
+			auto &DataDisk = Config.m_DataDisks.f_Insert();
+			DataDisk.m_ImagePath = DataDiskPath;
+			DataDisk.m_SizeGB = 1;
+			DataDisk.m_DeviceIdentifier = "LongerThanTwentyBytesIdentifier";
+
+			TCActor<CVirtualMachineActor> Machine = fg_CreateVirtualMachine(EVirtualizationBackend_MacOSVirtualization, fg_Move(Config));
+			auto AsyncDestroy = co_await fg_AsyncDestroy(Machine);
+
+			auto Result = co_await Machine(&CVirtualMachineActor::f_Start).f_Timeout(g_Timeout, "Timed out starting the machine").f_Wrap();
+			DMibExpectFalse((bool)Result);
+			DMibExpectFalse(CFile::fs_FileExists(DataDiskPath));
+		}
+
+		{
 			DMibTestPath("Boot");
 
 			CVirtualMachineConfig Config;

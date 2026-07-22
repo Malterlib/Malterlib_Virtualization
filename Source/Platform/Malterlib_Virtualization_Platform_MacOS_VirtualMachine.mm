@@ -589,6 +589,18 @@ namespace NMib::NVirtualization
 				pConfiguration.bootLoader = [[VZMacOSBootLoader alloc] init];
 			}
 
+			// If configuration fails, try to remove only the images created here. Preserve existing disk images.
+			TCVector<CStr> CreatedDataDiskImages;
+			auto RemoveCreatedDataDiskImages = g_OnScopeExit / [&]
+				{
+					for (auto &ImagePath : CreatedDataDiskImages)
+					{
+						if (unlink(ImagePath.f_GetStr()) != 0)
+							DMibLogWithCategory(Malterlib/Virtualization, Error, "Failed to remove data disk image {} after configuration failed: {}", ImagePath, strerror(errno));
+					}
+				}
+			;
+
 			{
 				NSMutableArray *pStorageDevices = [[NSMutableArray alloc] init];
 
@@ -597,6 +609,132 @@ namespace NMib::NVirtualization
 					return nullptr;
 
 				[pStorageDevices addObject: [[VZVirtioBlockDeviceConfiguration alloc] initWithAttachment: pDiskAttachment]];
+
+				// Check the path strings, size bounds and identifiers for all disks before creating any images.
+				constexpr uint64 c_BytesPerGB = 1024ull * 1024ull * 1024ull;
+				for (auto &DataDisk : _Config.m_DataDisks)
+				{
+					if (DataDisk.m_ImagePath.f_IsEmpty())
+					{
+						if (o_pError)
+							*o_pError = fg_CreateError("A data disk has no image path");
+
+						return nullptr;
+					}
+
+					if
+					(
+						!fg_CheckConvertible(DataDisk.m_ImagePath, "Data disk image path", o_pError)
+						|| !fg_CheckConvertible(DataDisk.m_DeviceIdentifier, "Data disk device identifier", o_pError)
+					)
+					{
+						return nullptr;
+					}
+
+					if (DataDisk.m_SizeGB > uint64(TCLimitsInt<off_t>::mc_Max) / c_BytesPerGB)
+					{
+						if (o_pError)
+							*o_pError = fg_CreateError("The requested size for data disk image {} is too large ({} GiB)"_f << DataDisk.m_ImagePath << DataDisk.m_SizeGB);
+
+						return nullptr;
+					}
+
+					if (DataDisk.m_DeviceIdentifier.f_IsEmpty())
+						continue;
+
+					if (!__builtin_available(macOS 12.3, *))
+					{
+						if (o_pError)
+							*o_pError = fg_CreateError("Data disk identifiers require macOS 12.3 or later on the host");
+
+						return nullptr;
+					}
+
+					if (![VZVirtioBlockDeviceConfiguration validateBlockDeviceIdentifier: fg_ToNSString(DataDisk.m_DeviceIdentifier) error: o_pError])
+						return nullptr;
+				}
+
+				for (auto &DataDisk : _Config.m_DataDisks)
+				{
+					// Resolve .. lexically so POSIX lookups and the attachment URL name the same file even when the path contains a symlink.
+					CStr ImagePath = NFile::CFile::fs_GetExpandedPath(DataDisk.m_ImagePath);
+
+					if (access(ImagePath.f_GetStr(), F_OK) != 0)
+					{
+						uint64 SizeGB = DataDisk.m_SizeGB ? DataDisk.m_SizeGB : 64;
+
+						CStr ImageDirectory = NFile::CFile::fs_GetPath(ImagePath);
+						if
+						(
+							!ImageDirectory.f_IsEmpty()
+							&& ![[NSFileManager defaultManager] createDirectoryAtURL: fg_ToFileURL(ImageDirectory) withIntermediateDirectories: true attributes: nullptr error: o_pError]
+						)
+						{
+							return nullptr;
+						}
+
+						CStr TemporaryPath = "{}.{}.creating"_f << ImagePath << arc4random();
+						// Restrict guest disk contents to the owner.
+						int DataDiskFile = open(TemporaryPath.f_GetStr(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+						if (DataDiskFile < 0)
+						{
+							if (o_pError)
+								*o_pError = fg_CreateError("Failed to create data disk image {}: {}"_f << TemporaryPath << strerror(errno));
+
+							return nullptr;
+						}
+
+						bool bSized = ftruncate(DataDiskFile, off_t(SizeGB * c_BytesPerGB)) == 0;
+						int SizeError = errno;
+						close(DataDiskFile);
+
+						// Link the image only after sizing it. If the destination appeared in the meantime, link leaves that image intact.
+						int PublishError = 0;
+						if (bSized)
+						{
+							if (link(TemporaryPath.f_GetStr(), ImagePath.f_GetStr()) == 0)
+								CreatedDataDiskImages.f_Insert(ImagePath);
+							else if (errno != EEXIST)
+								PublishError = errno;
+						}
+
+						if (unlink(TemporaryPath.f_GetStr()) != 0)
+							DMibLogWithCategory(Malterlib/Virtualization, Error, "Failed to remove temporary data disk image {}: {}", TemporaryPath, strerror(errno));
+
+						if (!bSized)
+						{
+							if (o_pError)
+								*o_pError = fg_CreateError("Failed to set the size of data disk image {}: {}"_f << ImagePath << strerror(SizeError));
+
+							return nullptr;
+						}
+
+						if (PublishError)
+						{
+							if (o_pError)
+								*o_pError = fg_CreateError("Failed to create data disk image {}: {}"_f << ImagePath << strerror(PublishError));
+
+							return nullptr;
+						}
+					}
+
+					VZDiskImageStorageDeviceAttachment *pDataDiskAttachment =
+						[
+							[VZDiskImageStorageDeviceAttachment alloc]
+							initWithURL: fg_ToFileURL(ImagePath)
+							readOnly: false
+							error: o_pError
+						]
+					;
+					if (!pDataDiskAttachment)
+						return nullptr;
+
+					VZVirtioBlockDeviceConfiguration *pDataDiskDevice = [[VZVirtioBlockDeviceConfiguration alloc] initWithAttachment: pDataDiskAttachment];
+					if (!DataDisk.m_DeviceIdentifier.f_IsEmpty())
+						pDataDiskDevice.blockDeviceIdentifier = fg_ToNSString(DataDisk.m_DeviceIdentifier);
+
+					[pStorageDevices addObject: pDataDiskDevice];
+				}
 
 				pConfiguration.storageDevices = pStorageDevices;
 			}
@@ -674,6 +812,10 @@ namespace NMib::NVirtualization
 					pConfiguration.pointingDevices = @[[[VZUSBScreenCoordinatePointingDeviceConfiguration alloc] init]];
 			}
 
+			if (![pConfiguration validateWithError: o_pError])
+				return nullptr;
+
+			RemoveCreatedDataDiskImages.f_Clear();
 			return pConfiguration;
 		}
 
@@ -1116,6 +1258,19 @@ namespace NMib::NVirtualization
 
 	NConcurrency::TCFuture<void> CVirtualMachineActor_MacOS::fp_StartMachine()
 	{
+		CStr StartOptionsError;
+		VZVirtualMachineStartOptions *pStartOptions = nullptr;
+
+		// Provisioning can create autoreleased objects on a worker thread without an autorelease pool.
+		@autoreleasepool
+		{
+			pStartOptions = fg_CreateStartOptions(mp_Config, StartOptionsError);
+		}
+
+		// Reject invalid provisioning before configuration can create disk images.
+		if (!StartOptionsError.f_IsEmpty())
+			co_return DMibErrorInstance(StartOptionsError);
+
 		// The blocking actor needs its own copy of the configuration because the work can outlive the machine actor.
 		CConfigurationResult ConfigurationResult;
 		{
@@ -1133,9 +1288,6 @@ namespace NMib::NVirtualization
 							if (!pConfiguration)
 								return {.m_Error = "Failed to create virtual machine configuration: {}"_f << fg_FromNSString([pError localizedDescription])};
 
-							if (![pConfiguration validateWithError: &pError])
-								return {.m_Error = "Invalid virtual machine configuration: {}"_f << fg_FromNSString([pError localizedDescription])};
-
 							return {.m_pConfiguration = pConfiguration};
 						}
 					}
@@ -1151,18 +1303,6 @@ namespace NMib::NVirtualization
 			co_return DMibErrorInstance("The virtual machine was destroyed while starting");
 
 		VZVirtualMachineConfiguration *pConfiguration = ConfigurationResult.m_pConfiguration;
-
-		CStr StartOptionsError;
-		VZVirtualMachineStartOptions *pStartOptions = nullptr;
-
-		// Actor workers have no autorelease pool, and validating the provisioning options can autorelease objects, an NSError among them
-		@autoreleasepool
-		{
-			pStartOptions = fg_CreateStartOptions(mp_Config, StartOptionsError);
-		}
-
-		if (!StartOptionsError.f_IsEmpty())
-			co_return DMibErrorInstance(StartOptionsError);
 
 		mp_pQueue = dispatch_queue_create("com.malterlib.virtualization", DISPATCH_QUEUE_SERIAL);
 
@@ -1296,18 +1436,16 @@ namespace NMib::NVirtualization
 		{
 			_Config.m_bGraphics = true;
 
-			NSError *pError = nullptr;
-			VZVirtualMachineConfiguration *pConfiguration = fg_CreateConfiguration(_Config, &pError);
-			if (!pConfiguration)
-				return "Failed to create virtual machine configuration: {}"_f << fg_FromNSString([pError localizedDescription]);
-
-			if (![pConfiguration validateWithError: &pError])
-				return "Invalid virtual machine configuration: {}"_f << fg_FromNSString([pError localizedDescription]);
-
+			// Reject invalid provisioning before configuration can create disk images.
 			CStr StartOptionsError;
 			VZVirtualMachineStartOptions *pStartOptions = fg_CreateStartOptions(_Config, StartOptionsError);
 			if (!StartOptionsError.f_IsEmpty())
 				return StartOptionsError;
+
+			NSError *pError = nullptr;
+			VZVirtualMachineConfiguration *pConfiguration = fg_CreateConfiguration(_Config, &pError);
+			if (!pConfiguration)
+				return "Failed to create virtual machine configuration: {}"_f << fg_FromNSString([pError localizedDescription]);
 
 			// The AppKit view drives the machine from the main thread, so the machine must use the main queue.
 			VZVirtualMachine *pVirtualMachine = [[VZVirtualMachine alloc] initWithConfiguration: pConfiguration queue: dispatch_get_main_queue()];
