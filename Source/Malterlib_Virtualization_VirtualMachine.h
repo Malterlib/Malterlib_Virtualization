@@ -43,12 +43,20 @@ namespace NMib::NVirtualization
 		bool m_bEnableRemoteLogin = false; // Enables SSH access to the guest.
 	};
 
+	struct CVirtualMachineDataDisk
+	{
+		NStr::CStr m_ImagePath;        // A missing raw image is created on a filesystem that supports hard links. The image is sparse where supported.
+		uint64 m_SizeGB = 0;           // Zero selects the default size for new images. Existing images keep their size.
+		NStr::CStr m_DeviceIdentifier; // A guest-visible identifier has at most 20 ASCII bytes and requires macOS 12.3 or later.
+	};
+
 	struct CVirtualMachineConfig
 	{
 		NStr::CStr m_BundleDirectory;                              // Holds Disk.img, and for macOS guests AuxiliaryStorage, HardwareModel and MachineIdentifier
 		uint32 m_CPUCount = 0;                                     // 0 selects the backend default
 		uint64 m_MemoryMB = 0;                                     // 0 selects the backend default
 		NContainer::TCMap<NStr::CStr, NStr::CStr> m_SharedFolders; // Tag to host path, shared read/write
+		NContainer::TCVector<CVirtualMachineDataDisk> m_DataDisks;
 		NStr::CStr m_MACAddress;                                   // "aa:bb:cc:dd:ee:ff", empty selects a random address
 		bool m_bGraphics = false;                                  // Also attaches guest keyboard and pointing devices
 		CMacOSGuestProvisioning m_Provisioning;                    // A nonempty username requests first-boot provisioning and enables m_bGraphics
