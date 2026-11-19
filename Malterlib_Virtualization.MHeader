@@ -53,6 +53,10 @@ Repository
 	{
 		Dependency.Indirect true
 	}
+	%Dependency "Lib_Malterlib_Network"
+	{
+		Dependency.Indirect true
+	}
 	%Dependency "Virtualization"
 	{
 		!!PlatformIsDarwin true
@@ -64,6 +68,16 @@ Repository
 		}
 	}
 	%Dependency "AppKit"
+	{
+		!!PlatformIsDarwin true
+
+		Dependency
+		{
+			Type "Framework"
+			Indirect true
+		}
+	}
+	%Dependency "vmnet"
 	{
 		!!PlatformIsDarwin true
 

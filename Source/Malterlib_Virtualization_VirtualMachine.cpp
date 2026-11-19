@@ -9,7 +9,13 @@ namespace NMib::NVirtualization
 	bool fg_IsVirtualizationAvailable_MacOS();
 	bool fg_HasGraphicalSession_MacOS();
 	NConcurrency::TCActor<CVirtualMachineActor> fg_CreateVirtualMachine_MacOS(CVirtualMachineConfig &&_Config);
-	auto fg_RunVirtualMachineWindow_MacOS(CVirtualMachineConfig &&_Config, NStr::CStr const &_Title, EVirtualMachineWindowFlag _Flags, NFunction::TCFunction<void ()> const &_fOnRunning)
+	auto fg_RunVirtualMachineWindow_MacOS
+		(
+			CVirtualMachineConfig &&_Config
+			, NStr::CStr const &_Title
+			, EVirtualMachineWindowFlag _Flags
+			, NFunction::TCFunction<void (NStr::CStr const &_GuestAddress)> const &_fOnRunning
+		)
 		-> NStr::CStr
 	;
 	NConcurrency::TCFuture<void> fg_CreateMacOSVMImage_MacOS(CMacOSVMImageCreateParams _Params, NFunction::TCFunction<void (fp64 _Progress)> _fOnProgress);
@@ -79,19 +85,21 @@ namespace NMib::NVirtualization
 #endif
 	}
 
-	// Call this on the process main thread. The call blocks until the guest stops. _fOnRunning runs once the machine
-	// has started, and must not throw. Returns an empty string on success, otherwise the error.
-	// Closing an ordinary window or quitting the app requests guest shutdown. If the guest is still running, the window attempts a forced stop
-	// when a graceful request is unavailable, fails or is repeated.
-	// In hosted mode (EVirtualMachineWindowFlag_Host), closing the window hides it and SIGTERM and SIGINT request shutdown.
-	// The hosted session attempts a forced stop if the guest is still running 30 seconds after the framework accepts the request.
+	// Run this function on the main thread. After startup, the call blocks until the guest stops. On a successful start, _fOnRunning receives the reserved IPv4
+	// address on an isolated network or an empty string on shared NAT. The callback must not throw.
+	// The function returns an empty string on success or an error description on failure. Expanding a relative bundle or disk path can throw if the current
+	// directory is unavailable.
+	// Closing an ordinary window or quitting the application requests shutdown. The controller defers requests received during startup until startup succeeds.
+	// For a running guest, the controller tries a forced stop if a graceful request is unavailable, fails or is repeated.
+	// With EVirtualMachineWindowFlag_Host, closing the window only hides it. SIGTERM and SIGINT request shutdown. The controller tries a forced stop if
+	// the guest is still running 30 seconds after the framework accepts a graceful request. A repeated signal can trigger a forced stop sooner.
 	auto fg_RunVirtualMachineWindow
 		(
 			EVirtualizationBackend _Backend
 			, CVirtualMachineConfig &&_Config
 			, NStr::CStr const &_Title
 			, EVirtualMachineWindowFlag _Flags
-			, NFunction::TCFunction<void ()> const &_fOnRunning
+			, NFunction::TCFunction<void (NStr::CStr const &_GuestAddress)> const &_fOnRunning
 		)
 		-> NStr::CStr
 	{
@@ -108,6 +116,28 @@ namespace NMib::NVirtualization
 
 		return "No virtualization backend with window support is available on this host";
 	}
+
+#ifndef DPlatformFamily_macOS
+	struct CGuestHostSocketForwarder::CInternal
+	{
+	};
+
+	CGuestHostSocketForwarder::CGuestHostSocketForwarder(NStr::CStr const &_SocketPath, uint32 _HostPort)
+	{
+	}
+
+	CGuestHostSocketForwarder::~CGuestHostSocketForwarder() = default;
+
+	auto CGuestHostSocketForwarder::fs_Start(NStr::CStr const &_SocketPath, uint32 _HostPort) -> NConcurrency::TCActor<CGuestHostSocketForwarder>
+	{
+		DMibError("Forwarding to host virtio sockets requires a macOS guest");
+	}
+
+	NConcurrency::TCFuture<void> CGuestHostSocketForwarder::fp_Destroy()
+	{
+		co_return {};
+	}
+#endif
 
 	// Keep the IPSW file in place until installation finishes. The installation queue calls _fOnProgress serially with the fraction completed.
 	// The callback runs outside the caller's actor and must not throw. An abort can reach the caller while a callback is still running.
