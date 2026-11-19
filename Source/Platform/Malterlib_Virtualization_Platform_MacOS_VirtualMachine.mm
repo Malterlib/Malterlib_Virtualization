@@ -1,18 +1,17 @@
 // Copyright © Unbroken AB
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-#include "../Malterlib_Virtualization_VirtualMachine.h"
+#include "Malterlib_Virtualization_Platform_MacOS.h"
 
 #include <Mib/File/File>
 #include <Mib/Concurrency/LogError>
 #include <Mib/Concurrency/AsyncDestroy>
 
-#import <Foundation/Foundation.h>
 #import <AppKit/AppKit.h>
-#import <Virtualization/Virtualization.h>
 
 #include <pthread.h>
 #include <signal.h>
+#include <sys/un.h>
 
 // The VM backend requires macOS 12. Guard newer APIs at the call site or when creating the options that enable them.
 #pragma clang diagnostic ignored "-Wunguarded-availability-new"
@@ -450,41 +449,62 @@ namespace NMib::NVirtualization
 			return pData;
 		}
 
-		// Block captures can be copied or destroyed on framework threads, including XPC reply threads. Without the pthread
-		// introspection hook, the current thread is initialized before the captured Malterlib value is copied or destroyed
-		template <typename t_CType>
-		struct TCBlockCapture
-		{
-			TCBlockCapture(t_CType const &_Value);
-#	ifndef DMibConfig_PThreadIntrospection
-			TCBlockCapture(TCBlockCapture const &_Other);
-			~TCBlockCapture();
-#	endif
+		using NPrivate::TCBlockCapture;
 
-			t_CType m_Value;
+		struct CMachineHostResources
+		{
+			NConcurrency::TCActor<NPrivate::CIsolatedNetwork> m_IsolatedNetwork;
+			NStr::CStr m_GuestAddress; // This is the address reserved for the guest on its isolated network.
+			NPrivate::CHostSocketForwards m_SocketForwards;
 		};
 
-		template <typename t_CType>
-		TCBlockCapture<t_CType>::TCBlockCapture(t_CType const &_Value)
-			: m_Value(_Value)
+		// The DHCP reservation uses the guest's MAC address. Generate a random MAC address before starting the network if none was configured.
+		// An empty result indicates success.
+		NStr::CStr fg_PrepareIsolatedNetworkMACAddress(CVirtualMachineConfig &o_Config, NPrivate::CEthernetAddress &o_Address)
 		{
+			VZMACAddress *pMACAddress = nullptr;
+			if (o_Config.m_MACAddress.f_IsEmpty())
+			{
+				pMACAddress = [VZMACAddress randomLocallyAdministeredAddress];
+				o_Config.m_MACAddress = fg_FromNSString(pMACAddress.string);
+			}
+			else
+			{
+				NStr::CStr Error = fg_CheckConvertible(o_Config.m_MACAddress, "MAC address");
+				if (!Error.f_IsEmpty())
+					return Error;
+
+				pMACAddress = [[VZMACAddress alloc] initWithString: fg_ToNSString(o_Config.m_MACAddress)];
+				if (!pMACAddress)
+					return "Invalid MAC address '{}'"_f << o_Config.m_MACAddress;
+			}
+
+			ether_addr_t EthernetAddress = pMACAddress.ethernetAddress;
+			memcpy(o_Address.m_Octets, EthernetAddress.octet, sizeof(o_Address.m_Octets));
+
+			return {};
 		}
 
-#	ifndef DMibConfig_PThreadIntrospection
-		template <typename t_CType>
-		TCBlockCapture<t_CType>::TCBlockCapture(TCBlockCapture const &_Other)
-			: m_Value((fg_SystemThreadInit(), _Other.m_Value))
+		// Takes ownership of _Resources before returning a future for closing forwarded connections and stopping the isolated network.
+		NConcurrency::TCFuture<void> fg_ReleaseHostResources(CMachineHostResources &&_Resources)
 		{
+			NConcurrency::TCFutureVector<void> Destroys;
+			if (_Resources.m_SocketForwards.m_Actor)
+				fg_Move(_Resources.m_SocketForwards.m_Actor).f_Destroy() > Destroys;
+
+			if (_Resources.m_IsolatedNetwork)
+				fg_Move(_Resources.m_IsolatedNetwork).f_Destroy() > Destroys;
+
+			_Resources.m_SocketForwards.m_pListener = nullptr;
+			_Resources.m_GuestAddress.f_Clear();
+
+			return fg_AllDone(Destroys);
 		}
 
-		template <typename t_CType>
-		TCBlockCapture<t_CType>::~TCBlockCapture()
-		{
-			fg_SystemThreadInit();
-		}
-#	endif
-
-		VZVirtualMachineConfiguration *fg_CreateConfiguration(CVirtualMachineConfig const &_Config, NSError **o_pError)
+		// In isolated mode, pass the guest socket handle in _pIsolatedNetworkFile for a network started with the configured MAC address.
+		// The attachment takes the descriptor from that handle. Its NSFileHandle closes the descriptor on deallocation. Shared NAT ignores the pointer.
+		auto fg_CreateConfiguration(CVirtualMachineConfig const &_Config, NNetwork::CInheritedSocketHandle *_pIsolatedNetworkFile, CMachineHostResources &o_Resources, NSError **o_pError)
+			-> VZVirtualMachineConfiguration *
 		{
 			if (_Config.m_BundleDirectory.f_IsEmpty())
 			{
@@ -742,16 +762,50 @@ namespace NMib::NVirtualization
 				pConfiguration.storageDevices = pStorageDevices;
 			}
 
+			if (!_Config.m_HostSocketForwards.f_IsEmpty())
+			{
+				TCMap<uint32, CStr> Forwards;
+				for (auto &Forward : _Config.m_HostSocketForwards)
+				{
+					if (!fg_CheckConvertible(Forward.m_SocketPath, "Host socket path", o_pError))
+						return nullptr;
+
+					if (Forward.m_SocketPath.f_IsEmpty() || Forward.m_SocketPath.f_GetLen() >= sizeof(sockaddr_un::sun_path))
+					{
+						if (o_pError)
+							*o_pError = fg_CreateError("Host socket path '{}' of port {} is empty or too long"_f << Forward.m_SocketPath << Forward.m_Port);
+
+						return nullptr;
+					}
+
+					if (Forwards.f_FindEqual(Forward.m_Port))
+					{
+						if (o_pError)
+							*o_pError = fg_CreateError("Port {} is forwarded more than once"_f << Forward.m_Port);
+
+						return nullptr;
+					}
+
+					Forwards[Forward.m_Port] = Forward.m_SocketPath;
+				}
+
+				pConfiguration.socketDevices = @[[[VZVirtioSocketDeviceConfiguration alloc] init]];
+
+				// Each connection uses two descriptors. The default assumes the OPEN_MAX limit requested by fg_SetupLimits and at most two macOS guests per host.
+				uint32 MaxConnections = _Config.m_MaxHostSocketForwardConnections ? _Config.m_MaxHostSocketForwardConnections : 256;
+				o_Resources.m_SocketForwards = NPrivate::fg_CreateHostSocketForwards(fg_Move(Forwards), MaxConnections);
+			}
+
 			{
 				VZVirtioNetworkDeviceConfiguration *pNetwork = [[VZVirtioNetworkDeviceConfiguration alloc] init];
-				pNetwork.attachment = [[VZNATNetworkDeviceAttachment alloc] init];
 
+				VZMACAddress *pMACAddress = nullptr;
 				if (!_Config.m_MACAddress.f_IsEmpty())
 				{
 					if (!fg_CheckConvertible(_Config.m_MACAddress, "MAC address", o_pError))
 						return nullptr;
 
-					VZMACAddress *pMACAddress = [[VZMACAddress alloc] initWithString: fg_ToNSString(_Config.m_MACAddress)];
+					pMACAddress = [[VZMACAddress alloc] initWithString: fg_ToNSString(_Config.m_MACAddress)];
 					if (!pMACAddress)
 					{
 						if (o_pError)
@@ -759,8 +813,34 @@ namespace NMib::NVirtualization
 
 						return nullptr;
 					}
+				}
 
+				if (pMACAddress)
 					pNetwork.MACAddress = pMACAddress;
+
+				switch (_Config.m_Network)
+				{
+				case EVirtualMachineNetwork_NAT: pNetwork.attachment = [[VZNATNetworkDeviceAttachment alloc] init]; break;
+				case EVirtualMachineNetwork_Isolated:
+					{
+						if (!_pIsolatedNetworkFile)
+						{
+							if (o_pError)
+								*o_pError = fg_CreateError("The isolated network was not started");
+
+							return nullptr;
+						}
+
+						int GuestFile = int(umint(_pIsolatedNetworkFile->f_Detach()));
+						NSFileHandle *pGuestFile = [[NSFileHandle alloc] initWithFileDescriptor: GuestFile closeOnDealloc: YES];
+						pNetwork.attachment = [[VZFileHandleNetworkDeviceAttachment alloc] initWithFileHandle: pGuestFile];
+					}
+					break;
+				default:
+					if (o_pError)
+						*o_pError = fg_CreateError("Unknown network {}"_f << uint32(_Config.m_Network));
+
+					return nullptr;
 				}
 
 				pConfiguration.networkDevices = @[pNetwork];
@@ -874,6 +954,7 @@ namespace NMib::NVirtualization
 		struct CConfigurationResult
 		{
 			VZVirtualMachineConfiguration *m_pConfiguration = nullptr;
+			CMachineHostResources m_HostResources;
 			NStr::CStr m_Error;
 		};
 
@@ -885,6 +966,7 @@ namespace NMib::NVirtualization
 		NConcurrency::TCFuture<void> f_ForceStop() override;
 		NConcurrency::TCFuture<EVirtualMachineState> f_GetState() override;
 		NConcurrency::TCFuture<EVirtualMachineCapability> f_GetCapabilities() override;
+		NConcurrency::TCFuture<NStr::CStr> f_GetGuestAddress() override;
 
 	protected:
 		NConcurrency::TCFuture<void> fp_Destroy() override;
@@ -912,17 +994,22 @@ namespace NMib::NVirtualization
 		static VZVirtualMachineState fsp_GetMachineState(VZVirtualMachine *_pVirtualMachine, dispatch_queue_t _pQueue);
 		void fp_UpdateStateFromMachine();
 		NConcurrency::TCFuture<void> fp_WaitForStartSettled();
+		NConcurrency::TCFuture<void> fp_ReleaseHostResources();
+		void fp_ReleaseHostResourcesInBackground();
 
 		CVirtualMachineConfig mp_Config;
+		CMachineHostResources mp_HostResources;    // The actor owns these resources and can retain them after a failed force-stop even if the machine stops or fails.
 		VZVirtualMachine *mp_pVirtualMachine = nullptr;
 		dispatch_queue_t mp_pQueue = nullptr;
 		EVirtualMachineState mp_State = EVirtualMachineState_Stopped;
 		umint mp_nStopsInFlight = 0;               // Starts wait for pending stops before replacing the machine.
+		umint mp_nHostResourceReleasesInFlight = 0;
 		CTransitionWaiters mp_StartResultWaiters;
 		CTransitionWaiters mp_StartSettledWaiters; // The waiters resolve successfully once startup settles, even if the start fails.
 		CTransitionWaiters mp_NoStopsInFlightWaiters;
 		CTransitionWaiters mp_ForceStopResultWaiters;
 		CTransitionWaiters mp_GracefulStopResultWaiters;
+		CTransitionWaiters mp_HostResourcesReleasedWaiters;
 		bool mp_bFrameworkStopPending = false;
 		bool mp_bGracefulStopInFlight = false;
 	};
@@ -967,7 +1054,10 @@ namespace NMib::NVirtualization
 		mp_StartSettledWaiters.f_Release();
 
 		if (!Result)
+		{
+			fp_ReleaseHostResourcesInBackground();
 			co_return Result.f_GetException();
+		}
 
 		co_return {};
 	}
@@ -1118,7 +1208,10 @@ namespace NMib::NVirtualization
 		mp_bFrameworkStopPending = false;
 
 		if (Result)
+		{
 			mp_State = EVirtualMachineState_Stopped;
+			co_await fp_ReleaseHostResources();
+		}
 		else
 		{
 			// A failed stop can leave the guest running. Preserve the running state so a start cannot replace the machine and state checks can still observe it.
@@ -1151,6 +1244,12 @@ namespace NMib::NVirtualization
 		co_return EVirtualMachineCapability_SharedFolders | EVirtualMachineCapability_MacOSGuests;
 	}
 
+	// Returns the reserved guest address, or an empty string if the machine has no isolated network.
+	NConcurrency::TCFuture<NStr::CStr> CVirtualMachineActor_MacOS::f_GetGuestAddress()
+	{
+		co_return mp_HostResources.m_GuestAddress;
+	}
+
 	NConcurrency::TCFuture<void> CVirtualMachineActor_MacOS::fp_Destroy()
 	{
 		co_await f_ForceStop().f_Wrap() > fg_LogError("Malterlib/Virtualization", "Failed to stop virtual machine at destroy");
@@ -1158,7 +1257,44 @@ namespace NMib::NVirtualization
 		mp_pVirtualMachine = nullptr;
 		mp_pQueue = nullptr;
 
+		co_await fp_ReleaseHostResources();
+
 		co_return co_await CActor::fp_Destroy();
+	}
+
+	// Waits for teardown even if another call has already moved the resources out of mp_HostResources.
+	NConcurrency::TCFuture<void> CVirtualMachineActor_MacOS::fp_ReleaseHostResources()
+	{
+		if (!mp_HostResources.m_IsolatedNetwork && !mp_HostResources.m_SocketForwards.m_Actor)
+		{
+			mp_HostResources = {};
+
+			if (mp_nHostResourceReleasesInFlight)
+				co_await mp_HostResourcesReleasedWaiters.f_Wait();
+
+			co_return {};
+		}
+
+		++mp_nHostResourceReleasesInFlight;
+		auto ReleaseDone = g_OnScopeExit / [this]
+			{
+				if (--mp_nHostResourceReleasesInFlight == 0)
+					mp_HostResourcesReleasedWaiters.f_Release();
+			}
+		;
+
+		co_await fg_ReleaseHostResources(fg_Move(mp_HostResources)).f_Wrap()
+			> NConcurrency::fg_LogError("Malterlib/Virtualization", "Failed to release the host resources of a virtual machine")
+		;
+
+		co_return {};
+	}
+
+	// Moves the resources out before returning and tears them down asynchronously. A new start, a successful stop of an existing machine or
+	// actor destruction waits for pending teardown. A stop that finds no machine can return while teardown is pending.
+	void CVirtualMachineActor_MacOS::fp_ReleaseHostResourcesInBackground()
+	{
+		fp_ReleaseHostResources() > fg_LogError("Malterlib/Virtualization", "Failed to release the host resources of a stopped virtual machine");
 	}
 
 	NConcurrency::TCFuture<void> CVirtualMachineActor_MacOS::CTransitionWaiters::f_Wait()
@@ -1236,6 +1372,7 @@ namespace NMib::NVirtualization
 			if (State == VZVirtualMachineStateStopped || State == VZVirtualMachineStateError)
 			{
 				mp_State = EVirtualMachineState_Stopped;
+				co_await fp_ReleaseHostResources();
 				co_return {};
 			}
 
@@ -1249,6 +1386,8 @@ namespace NMib::NVirtualization
 
 	NConcurrency::TCFuture<void> CVirtualMachineActor_MacOS::fp_StartMachine()
 	{
+		co_await fp_ReleaseHostResources();
+
 		CStr StartOptionsError;
 		VZVirtualMachineStartOptions *pStartOptions = nullptr;
 
@@ -1262,6 +1401,33 @@ namespace NMib::NVirtualization
 		if (!StartOptionsError.f_IsEmpty())
 			co_return DMibErrorInstance(StartOptionsError);
 
+		CVirtualMachineConfig Config = mp_Config;
+		NStorage::TCOptional<NNetwork::CInheritedSocketHandle> IsolatedNetworkFile;
+
+		if (Config.m_Network == EVirtualMachineNetwork_Isolated)
+		{
+			NPrivate::CEthernetAddress GuestMACAddress;
+			CStr MACAddressError;
+			@autoreleasepool
+			{
+				MACAddressError = fg_PrepareIsolatedNetworkMACAddress(Config, GuestMACAddress);
+			}
+
+			if (!MACAddressError.f_IsEmpty())
+				co_return DMibErrorInstance("Failed to create virtual machine configuration: {}"_f << MACAddressError);
+
+			mp_HostResources.m_IsolatedNetwork = NConcurrency::fg_ConstructActor<NPrivate::CIsolatedNetwork>();
+			auto NetworkResult = co_await mp_HostResources.m_IsolatedNetwork(&NPrivate::CIsolatedNetwork::f_Start, GuestMACAddress).f_Wrap();
+			if (!NetworkResult)
+				co_return DMibErrorInstance("Failed to create virtual machine configuration: {}"_f << NetworkResult.f_GetExceptionStr());
+
+			if (f_IsDestroyed())
+				co_return DMibErrorInstance("The virtual machine was destroyed while starting");
+
+			mp_HostResources.m_GuestAddress = NetworkResult->m_GuestAddress;
+			IsolatedNetworkFile = fg_Move(NetworkResult->m_GuestFile);
+		}
+
 		// Configuration reads bundle files on a blocking actor. Copy mp_Config because the dispatched work can outlive the machine actor.
 		CConfigurationResult ConfigurationResult;
 		{
@@ -1269,17 +1435,18 @@ namespace NMib::NVirtualization
 
 			ConfigurationResult = co_await
 				(
-					NConcurrency::g_Dispatch(BlockingActorCheckout) / [Config = mp_Config]() -> CConfigurationResult
+					NConcurrency::g_Dispatch(BlockingActorCheckout) / [Config = fg_Move(Config), IsolatedNetworkFile = fg_Move(IsolatedNetworkFile)]() mutable -> CConfigurationResult
 					{
 						// Blocking actor threads have no autorelease pool.
 						@autoreleasepool
 						{
+							CMachineHostResources HostResources;
 							NSError *pError = nullptr;
-							VZVirtualMachineConfiguration *pConfiguration = fg_CreateConfiguration(Config, &pError);
+							VZVirtualMachineConfiguration *pConfiguration = fg_CreateConfiguration(Config, IsolatedNetworkFile ? &*IsolatedNetworkFile : nullptr, HostResources, &pError);
 							if (!pConfiguration)
 								return {.m_Error = "Failed to create virtual machine configuration: {}"_f << fg_FromNSString([pError localizedDescription])};
 
-							return {.m_pConfiguration = pConfiguration};
+							return {.m_pConfiguration = pConfiguration, .m_HostResources = fg_Move(HostResources)};
 						}
 					}
 				)
@@ -1289,11 +1456,14 @@ namespace NMib::NVirtualization
 		if (!ConfigurationResult.m_pConfiguration)
 			co_return DMibErrorInstance(ConfigurationResult.m_Error);
 
+		mp_HostResources.m_SocketForwards = fg_Move(ConfigurationResult.m_HostResources.m_SocketForwards);
+
 		// Destruction can begin while configuration is suspended. Starting after that point would boot a guest that teardown must force-stop.
 		if (f_IsDestroyed())
 			co_return DMibErrorInstance("The virtual machine was destroyed while starting");
 
 		VZVirtualMachineConfiguration *pConfiguration = ConfigurationResult.m_pConfiguration;
+		MalterlibHostSocketForwardListener *pSocketForwardListener = mp_HostResources.m_SocketForwards.m_pListener;
 
 		mp_pQueue = dispatch_queue_create("com.malterlib.virtualization", DISPATCH_QUEUE_SERIAL);
 
@@ -1310,6 +1480,8 @@ namespace NMib::NVirtualization
 					@autoreleasepool
 					{
 						mp_pVirtualMachine = [[VZVirtualMachine alloc] initWithConfiguration: pConfiguration queue: mp_pQueue];
+						if (pSocketForwardListener)
+							[pSocketForwardListener attachToSocketDevice: (VZVirtioSocketDevice *)mp_pVirtualMachine.socketDevices.firstObject];
 					}
 				}
 			)
@@ -1383,6 +1555,10 @@ namespace NMib::NVirtualization
 			mp_State = EVirtualMachineState_Stopped;
 		else if (State == VZVirtualMachineStateError)
 			mp_State = EVirtualMachineState_Failed;
+		else
+			return;
+
+		fp_ReleaseHostResourcesInBackground();
 	}
 
 	// A stop must wait for a pending start that could still boot the machine.
@@ -1407,7 +1583,14 @@ namespace NMib::NVirtualization
 		return NConcurrency::fg_ConstructActor<CVirtualMachineActor_MacOS>(fg_Move(_Config));
 	}
 
-	CStr fg_RunVirtualMachineWindow_MacOS(CVirtualMachineConfig &&_Config, CStr const &_Title, EVirtualMachineWindowFlag _Flags, NFunction::TCFunction<void ()> const &_fOnRunning)
+	auto fg_RunVirtualMachineWindow_MacOS
+		(
+			CVirtualMachineConfig &&_Config
+			, CStr const &_Title
+			, EVirtualMachineWindowFlag _Flags
+			, NFunction::TCFunction<void (CStr const &_GuestAddress)> const &_fOnRunning
+		)
+		-> CStr
 	{
 		if (!fg_IsVirtualizationAvailable_MacOS())
 			return "Virtualization is not available on this host";
@@ -1433,13 +1616,53 @@ namespace NMib::NVirtualization
 			if (!StartOptionsError.f_IsEmpty())
 				return StartOptionsError;
 
+			// The window call waits for forwarding and network teardown before returning. The vmnet interface has up to 10 seconds to stop.
+			CMachineHostResources HostResources;
+			auto ReleaseHostResources = g_OnScopeExit / [&]
+				{
+					try
+					{
+						fg_ReleaseHostResources(fg_Move(HostResources)).f_CallSync();
+					}
+					catch (NException::CException const &_Exception)
+					{
+						DMibLogWithCategory(Malterlib/Virtualization, Error, "Failed to release the host resources of a virtual machine: {}", _Exception);
+					}
+				}
+			;
+
+			NStorage::TCOptional<NNetwork::CInheritedSocketHandle> IsolatedNetworkFile;
+			if (_Config.m_Network == EVirtualMachineNetwork_Isolated)
+			{
+				NPrivate::CEthernetAddress GuestMACAddress;
+				CStr MACAddressError = fg_PrepareIsolatedNetworkMACAddress(_Config, GuestMACAddress);
+				if (!MACAddressError.f_IsEmpty())
+					return "Failed to create virtual machine configuration: {}"_f << MACAddressError;
+
+				HostResources.m_IsolatedNetwork = NConcurrency::fg_ConstructActor<NPrivate::CIsolatedNetwork>();
+				try
+				{
+					auto NetworkResult = HostResources.m_IsolatedNetwork(&NPrivate::CIsolatedNetwork::f_Start, GuestMACAddress).f_CallSync();
+					HostResources.m_GuestAddress = NetworkResult.m_GuestAddress;
+					IsolatedNetworkFile = fg_Move(NetworkResult.m_GuestFile);
+				}
+				catch (NException::CException const &_Exception)
+				{
+					return "Failed to create virtual machine configuration: {}"_f << _Exception;
+				}
+			}
+
 			NSError *pError = nullptr;
-			VZVirtualMachineConfiguration *pConfiguration = fg_CreateConfiguration(_Config, &pError);
+			VZVirtualMachineConfiguration *pConfiguration = fg_CreateConfiguration(_Config, IsolatedNetworkFile ? &*IsolatedNetworkFile : nullptr, HostResources, &pError);
 			if (!pConfiguration)
 				return "Failed to create virtual machine configuration: {}"_f << fg_FromNSString([pError localizedDescription]);
 
 			// The AppKit view drives the machine from the main thread, so the machine must use the main queue.
 			VZVirtualMachine *pVirtualMachine = [[VZVirtualMachine alloc] initWithConfiguration: pConfiguration queue: dispatch_get_main_queue()];
+			if (HostResources.m_SocketForwards.m_pListener)
+				[HostResources.m_SocketForwards.m_pListener attachToSocketDevice: (VZVirtioSocketDevice *)pVirtualMachine.socketDevices.firstObject];
+
+			TCBlockCapture<CStr> GuestAddress(HostResources.m_GuestAddress);
 
 			NSApplication *pApplication = [NSApplication sharedApplication];
 			[pApplication setActivationPolicy: NSApplicationActivationPolicyRegular];
@@ -1494,7 +1717,7 @@ namespace NMib::NVirtualization
 			[pApplication activateIgnoringOtherApps: YES];
 
 			__block CStr StartError;
-			TCBlockCapture<NFunction::TCFunction<void ()>> OnRunning(_fOnRunning);
+			TCBlockCapture<NFunction::TCFunction<void (CStr const &_GuestAddress)>> OnRunning(_fOnRunning);
 			void (^fStartCompletion)(NSError *_pStartError) = ^(NSError *_pStartError)
 				{
 					if (_pStartError)
@@ -1505,7 +1728,7 @@ namespace NMib::NVirtualization
 					else
 					{
 						if (OnRunning.m_Value)
-							OnRunning.m_Value();
+							OnRunning.m_Value(GuestAddress.m_Value);
 
 						[pController startDidFinish];
 					}
@@ -1942,7 +2165,13 @@ namespace NMib::NVirtualization
 		DMibError("Virtualization is not available on this host");
 	}
 
-	auto fg_RunVirtualMachineWindow_MacOS(CVirtualMachineConfig &&_Config, NStr::CStr const &_Title, EVirtualMachineWindowFlag _Flags, NFunction::TCFunction<void ()> const &_fOnRunning)
+	auto fg_RunVirtualMachineWindow_MacOS
+		(
+			CVirtualMachineConfig &&_Config
+			, NStr::CStr const &_Title
+			, EVirtualMachineWindowFlag _Flags
+			, NFunction::TCFunction<void (NStr::CStr const &_GuestAddress)> const &_fOnRunning
+		)
 		-> NStr::CStr
 	{
 		return "Virtualization is not available on this host";

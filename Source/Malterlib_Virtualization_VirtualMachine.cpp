@@ -9,7 +9,13 @@ namespace NMib::NVirtualization
 	bool fg_IsVirtualizationAvailable_MacOS();
 	bool fg_HasGraphicalSession_MacOS();
 	NConcurrency::TCActor<CVirtualMachineActor> fg_CreateVirtualMachine_MacOS(CVirtualMachineConfig &&_Config);
-	auto fg_RunVirtualMachineWindow_MacOS(CVirtualMachineConfig &&_Config, NStr::CStr const &_Title, EVirtualMachineWindowFlag _Flags, NFunction::TCFunction<void ()> const &_fOnRunning)
+	auto fg_RunVirtualMachineWindow_MacOS
+		(
+			CVirtualMachineConfig &&_Config
+			, NStr::CStr const &_Title
+			, EVirtualMachineWindowFlag _Flags
+			, NFunction::TCFunction<void (NStr::CStr const &_GuestAddress)> const &_fOnRunning
+		)
 		-> NStr::CStr
 	;
 	NConcurrency::TCFuture<void> fg_CreateMacOSVMImage_MacOS(CMacOSVMImageCreateParams _Params, NFunction::TCFunction<void (fp64 _Progress)> _fOnProgress);
@@ -80,7 +86,8 @@ namespace NMib::NVirtualization
 	}
 
 	// Call this on the process main thread. The call blocks until the guest stops. _fOnRunning runs once the machine
-	// has started, and must not throw. Returns an empty string on success, otherwise the error.
+	// has started. It receives the isolated-network guest address or an empty string and must not throw.
+	// Returns an empty string on success or an error description on failure. Expanding a relative bundle path throws if the current directory is gone.
 	// Closing an ordinary window or quitting the app requests guest shutdown. If the guest is still running, the window attempts a forced stop
 	// when a graceful request is unavailable, fails or is repeated.
 	// In hosted mode (EVirtualMachineWindowFlag_Host), closing the window hides it and SIGTERM and SIGINT request shutdown.
@@ -91,7 +98,7 @@ namespace NMib::NVirtualization
 			, CVirtualMachineConfig &&_Config
 			, NStr::CStr const &_Title
 			, EVirtualMachineWindowFlag _Flags
-			, NFunction::TCFunction<void ()> const &_fOnRunning
+			, NFunction::TCFunction<void (NStr::CStr const &_GuestAddress)> const &_fOnRunning
 		)
 		-> NStr::CStr
 	{
@@ -108,6 +115,28 @@ namespace NMib::NVirtualization
 
 		return "No virtualization backend with window support is available on this host";
 	}
+
+#ifndef DPlatformFamily_macOS
+	struct CGuestHostSocketForwarder::CInternal
+	{
+	};
+
+	CGuestHostSocketForwarder::CGuestHostSocketForwarder(NStr::CStr const &_SocketPath, uint32 _HostPort)
+	{
+	}
+
+	CGuestHostSocketForwarder::~CGuestHostSocketForwarder() = default;
+
+	auto CGuestHostSocketForwarder::fs_Start(NStr::CStr const &_SocketPath, uint32 _HostPort) -> NConcurrency::TCActor<CGuestHostSocketForwarder>
+	{
+		DMibError("Forwarding to virtio sockets of the host is only supported in macOS guests");
+	}
+
+	NConcurrency::TCFuture<void> CGuestHostSocketForwarder::fp_Destroy()
+	{
+		co_return {};
+	}
+#endif
 
 	// Requires the macOS backend on Apple silicon. The installation queue serializes _fOnProgress calls with sampled progress fractions.
 	// The callback runs outside the caller's actor and must not throw. The last call returns before any result except an abort.

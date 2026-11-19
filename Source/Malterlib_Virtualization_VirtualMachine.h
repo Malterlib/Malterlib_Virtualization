@@ -6,6 +6,13 @@
 #include <Mib/Core/Core>
 #include <Mib/Concurrency/ConcurrencyManager>
 #include <Mib/Function/Function>
+#include <Mib/Storage/UniquePointer>
+
+namespace NMib::NNetwork
+{
+	struct CInheritedSocketHandle;
+	struct CSocket;
+}
 
 namespace NMib::NVirtualization
 {
@@ -50,16 +57,32 @@ namespace NMib::NVirtualization
 		NStr::CStr m_DeviceIdentifier; // A guest-visible identifier has at most 20 ASCII bytes and requires macOS 12.3 or later.
 	};
 
+	enum EVirtualMachineNetwork : uint32
+	{
+		EVirtualMachineNetwork_NAT        // The host's shared NAT network allows access to the host, local network and other guests.
+		, EVirtualMachineNetwork_Isolated // Requires macOS 26. Allows public IPv4 and limited gateway access for DHCP, DNS and host-initiated TCP.
+	};
+
+	// Forwards guest-initiated connections on host virtio port m_Port to the host Unix domain socket at m_SocketPath.
+	struct CVirtualMachineHostSocketForward
+	{
+		uint32 m_Port = 0;
+		NStr::CStr m_SocketPath;
+	};
+
 	struct CVirtualMachineConfig
 	{
-		NStr::CStr m_BundleDirectory;                              // Holds Disk.img, and for macOS guests AuxiliaryStorage, HardwareModel and MachineIdentifier
-		uint32 m_CPUCount = 0;                                     // 0 selects the backend default
-		uint64 m_MemoryMB = 0;                                     // 0 selects the backend default
-		NContainer::TCMap<NStr::CStr, NStr::CStr> m_SharedFolders; // Tag to host path, shared read/write
+		NStr::CStr m_BundleDirectory;                                                // Contains Disk.img and, for macOS guests, AuxiliaryStorage, HardwareModel and MachineIdentifier.
+		uint32 m_CPUCount = 0;                                                       // Zero selects the backend default.
+		uint64 m_MemoryMB = 0;                                                       // Zero selects the backend default.
+		NContainer::TCMap<NStr::CStr, NStr::CStr> m_SharedFolders;                   // Maps guest mount tags to host paths shared with read and write access.
 		NContainer::TCVector<CVirtualMachineDataDisk> m_DataDisks;
-		NStr::CStr m_MACAddress;                                   // "aa:bb:cc:dd:ee:ff", empty selects a random address
-		bool m_bGraphics = false;                                  // Also attaches guest keyboard and pointing devices
-		CMacOSGuestProvisioning m_Provisioning;                    // A nonempty username requests first-boot provisioning and enables m_bGraphics
+		NStr::CStr m_MACAddress;                                                     // Use the form aa:bb:cc:dd:ee:ff. An empty string selects a random address.
+		EVirtualMachineNetwork m_Network = EVirtualMachineNetwork_NAT;
+		NContainer::TCVector<CVirtualMachineHostSocketForward> m_HostSocketForwards; // Each forward must have a unique virtio port.
+		uint32 m_MaxHostSocketForwardConnections = 0;                                // The limit applies across all forwards. Zero selects the backend default.
+		bool m_bGraphics = false;                                                    // Also attaches a keyboard and pointing device.
+		CMacOSGuestProvisioning m_Provisioning;                                      // A nonempty username requests first-boot provisioning and enables graphics.
 	};
 
 	struct CVirtualMachineActor : public NConcurrency::CActor
@@ -70,6 +93,27 @@ namespace NMib::NVirtualization
 		virtual NConcurrency::TCFuture<void> f_ForceStop() = 0;
 		virtual NConcurrency::TCFuture<EVirtualMachineState> f_GetState() = 0;
 		virtual NConcurrency::TCFuture<EVirtualMachineCapability> f_GetCapabilities() = 0;
+		virtual NConcurrency::TCFuture<NStr::CStr> f_GetGuestAddress() = 0;
+	};
+
+	struct CGuestHostSocketForwarder : public NConcurrency::CActor
+	{
+		CGuestHostSocketForwarder(NStr::CStr const &_SocketPath, uint32 _HostPort);
+		~CGuestHostSocketForwarder();
+
+		static auto fs_Start(NStr::CStr const &_SocketPath, uint32 _HostPort) -> NConcurrency::TCActor<CGuestHostSocketForwarder>;
+
+	protected:
+		NConcurrency::TCFuture<void> fp_Destroy() override;
+
+	private:
+		struct CInternal;
+
+		void fp_SetListenSocket(NStorage::TCUniquePointer<NNetwork::CSocket> _pListenSocket);
+		void fp_Accept();
+		NConcurrency::TCFuture<void> fp_Forward(NConcurrency::TCFuture<NNetwork::CInheritedSocketHandle> _AcceptedConnection);
+
+		NStorage::TCUniquePointer<CInternal> mp_pInternal;
 	};
 
 	bool fg_IsVirtualizationBackendAvailable(EVirtualizationBackend _Backend);
@@ -89,7 +133,7 @@ namespace NMib::NVirtualization
 			, CVirtualMachineConfig &&_Config
 			, NStr::CStr const &_Title
 			, EVirtualMachineWindowFlag _Flags = EVirtualMachineWindowFlag_None
-			, NFunction::TCFunction<void ()> const &_fOnRunning = {}
+			, NFunction::TCFunction<void (NStr::CStr const &_GuestAddress)> const &_fOnRunning = {}
 		)
 		-> NStr::CStr
 	;

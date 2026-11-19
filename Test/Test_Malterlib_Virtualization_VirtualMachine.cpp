@@ -10,8 +10,15 @@
 
 #ifdef DPlatformFamily_macOS
 #	include <sys/sysctl.h>
+#	include <sys/socket.h>
 #	include <sys/stat.h>
+#	include <sys/un.h>
+#	include <arpa/inet.h>
+#	include <net/if.h>
+#	include <netinet/in.h>
 #	include <fcntl.h>
+#	include <ifaddrs.h>
+#	include <poll.h>
 #	include <unistd.h>
 #endif
 
@@ -76,112 +83,6 @@ namespace NTestVirtualizationVM
 		return bHypervisorSupport != 0;
 	}
 #endif
-
-	// Accepts one or two hex digits per octet, since the DHCP leases file omits leading zeros
-	bool fg_ParseMACOctets(ch8 const *_pStr, umint _Len, uint8 (&o_Octets)[6])
-	{
-		umint iOctet = 0;
-		umint iChar = 0;
-		while (iOctet < 6)
-		{
-			uint32 Value = 0;
-			umint nDigits = 0;
-			for (; iChar < _Len && nDigits < 2; ++iChar, ++nDigits)
-			{
-				ch8 Char = _pStr[iChar];
-				if (Char >= '0' && Char <= '9')
-					Value = Value * 16 + umint(Char - '0');
-				else if (Char >= 'a' && Char <= 'f')
-					Value = Value * 16 + umint(Char - 'a' + 10);
-				else if (Char >= 'A' && Char <= 'F')
-					Value = Value * 16 + umint(Char - 'A' + 10);
-				else
-					break;
-			}
-
-			if (!nDigits)
-				return false;
-
-			o_Octets[iOctet++] = uint8(Value);
-
-			if (iOctet < 6)
-			{
-				if (iChar >= _Len || _pStr[iChar] != ':')
-					return false;
-				++iChar;
-			}
-		}
-
-		return iOctet == 6 && iChar == _Len;
-	}
-
-	CStr fg_FindDHCPLease(CStr const &_MACAddress)
-	{
-		uint8 TargetOctets[6];
-		if (!fg_ParseMACOctets(_MACAddress.f_GetStr(), _MACAddress.f_GetLen(), TargetOctets))
-			return {};
-
-		CStr const LeasesPath = "/var/db/dhcpd_leases";
-		if (!CFile::fs_FileExists(LeasesPath))
-			return {};
-
-		CStr Contents = CFile::fs_ReadStringFromFile(LeasesPath);
-
-		ch8 const *pContents = Contents.f_GetStr();
-		umint Len = Contents.f_GetLen();
-
-		CStr EntryIP;
-		umint iLineStart = 0;
-		for (umint iChar = 0; iChar <= Len; ++iChar)
-		{
-			if (iChar < Len && pContents[iChar] != '\n')
-				continue;
-
-			umint iStart = iLineStart;
-			umint iEnd = iChar;
-			iLineStart = iChar + 1;
-
-			while (iStart < iEnd && (pContents[iStart] == ' ' || pContents[iStart] == '\t'))
-				++iStart;
-			while (iEnd > iStart && (pContents[iEnd - 1] == ' ' || pContents[iEnd - 1] == '\r'))
-				--iEnd;
-
-			CStr Line = Contents.f_Extract(iStart, iEnd - iStart);
-
-			if (Line == "{")
-			{
-				EntryIP = {};
-				continue;
-			}
-
-			if (Line.f_StartsWith("ip_address="))
-			{
-				EntryIP = Line.f_Extract(11, Line.f_GetLen() - 11);
-				continue;
-			}
-
-			if (Line.f_StartsWith("hw_address=1,"))
-			{
-				CStr EntryMAC = Line.f_Extract(13, Line.f_GetLen() - 13);
-
-				uint8 EntryOctets[6];
-				if (!fg_ParseMACOctets(EntryMAC.f_GetStr(), EntryMAC.f_GetLen(), EntryOctets))
-					continue;
-
-				bool bMatch = true;
-				for (umint iOctet = 0; iOctet < 6; ++iOctet)
-				{
-					if (EntryOctets[iOctet] != TargetOctets[iOctet])
-						bMatch = false;
-				}
-
-				if (bMatch && !EntryIP.f_IsEmpty())
-					return EntryIP;
-			}
-		}
-
-		return {};
-	}
 
 	// The guest controls the final path component. Open it without following a symlink and read only a bounded prefix of a regular file.
 	// On failure, return a description in place of the file contents.
@@ -456,6 +357,584 @@ namespace NTestVirtualizationVM
 
 		co_return {};
 	}
+
+	CStr fg_CachedGuestMarker(CStr const &_BundleDirectory)
+	{
+		return _BundleDirectory / "TestInstallComplete";
+	}
+
+	CStr fg_RestoreImageIdentity(CStr const &_RestoreImage)
+	{
+		return "{}\n"
+			"{}\n"
+			"{}"_f
+			<< CFile::fs_GetExpandedPath(_RestoreImage)
+			<< CFile::fs_GetFileSize(_RestoreImage)
+			<< NTime::CTimeConvert(CFile::fs_GetWriteTime(_RestoreImage)).f_UnixSeconds()
+		;
+	}
+
+	// Returns whether the install marker matches the recorded identity of _RestoreImage. Deletes an existing bundle directory if the marker is missing or differs.
+	TCFuture<bool> fg_IsCachedGuestInstalled(CStr _BundleDirectory, CStr _RestoreImage)
+	{
+		auto BlockingActorCheckout = fg_BlockingActor();
+
+		co_return co_await
+			(
+				g_Dispatch(BlockingActorCheckout) / [_BundleDirectory, _RestoreImage]() -> bool
+				{
+					CStr InstalledMarker = fg_CachedGuestMarker(_BundleDirectory);
+					bool bInstalled = CFile::fs_FileExists(InstalledMarker) && CFile::fs_ReadStringFromFile(InstalledMarker, true) == fg_RestoreImageIdentity(_RestoreImage);
+
+					if (!bInstalled && CFile::fs_FileExists(_BundleDirectory, EFileAttrib_Directory))
+						CFile::fs_DeleteDirectoryRecursive(_BundleDirectory, true);
+
+					return bInstalled;
+				}
+			)
+		;
+	}
+
+	TCFuture<void> fg_InstallCachedGuest(CStr _BundleDirectory, CStr _RestoreImage)
+	{
+		CMacOSVMImageCreateParams Params;
+		Params.m_BundleDirectory = _BundleDirectory;
+		Params.m_RestoreImagePath = _RestoreImage;
+		Params.m_DiskSizeGB = 48;
+
+		co_await fg_CreateMacOSVMImage(fg_Move(Params)).f_Timeout(g_InstallTimeout, "Timed out installing the guest");
+
+		auto BlockingActorCheckout = fg_BlockingActor();
+
+		co_await
+			(
+				g_Dispatch(BlockingActorCheckout) / [_BundleDirectory, _RestoreImage]()
+				{
+					// An interrupted install can leave a full-size disk image. Write the marker only after installation succeeds.
+					// Record the restore image’s expanded path, size and modification time in whole Unix seconds.
+					// A change in the recorded values invalidates the cached bundle.
+					CFile::fs_WriteStringToFile(fg_CachedGuestMarker(_BundleDirectory), fg_RestoreImageIdentity(_RestoreImage), false);
+				}
+			)
+		;
+
+		co_return {};
+	}
+
+	// A successful probe confirms that the target account can run a command over SSH.
+	TCFuture<bool> fg_WaitForGuestSSH(TCActor<CActor> _CallbackActor, CStr _Target, CStr _Password)
+	{
+		for (umint Attempt = 0; Attempt < 240; ++Attempt)
+		{
+			if (Attempt)
+				co_await fg_Timeout(5.0);
+
+			auto Result = co_await fg_RunGuestSSH(_CallbackActor, _Target, _Password, "echo MibReady", {}, 30.0).f_Wrap();
+			if (Result && Result->m_ExitCode == 0 && Result->m_Output.f_Find("MibReady") >= 0)
+				co_return true;
+		}
+
+		co_return false;
+	}
+
+#ifdef DPlatformFamily_macOS
+	struct CTestListenSocket
+	{
+		CTestListenSocket() = default;
+		CTestListenSocket(CTestListenSocket const &_Other) = delete;
+		~CTestListenSocket();
+
+		CTestListenSocket &operator = (CTestListenSocket const &_Other) = delete;
+
+		CStr m_UnixPath; // The destructor unlinks this path when it closes the listener.
+		int m_File = -1;
+		uint16 m_Port = 0;
+	};
+
+	CTestListenSocket::~CTestListenSocket()
+	{
+		if (m_File >= 0 && close(m_File) != 0)
+			DMibConErrOut("Failed to close a test listen socket: {}\n", strerror(errno));
+
+		if (!m_UnixPath.f_IsEmpty() && unlink(m_UnixPath.f_GetStr()) != 0)
+			DMibConErrOut("Failed to remove the test socket {}: {}\n", m_UnixPath, strerror(errno));
+	}
+
+	// Bind the IPv4 wildcard address to listen on all host IPv4 addresses, including the host end of each VM network.
+	void fg_ListenOnAllInterfaces(CTestListenSocket &o_Socket)
+	{
+		o_Socket.m_File = socket(AF_INET, SOCK_STREAM, 0);
+		if (o_Socket.m_File < 0)
+			DMibError("Failed to create a TCP socket: {}"_f << strerror(errno));
+
+		sockaddr_in Address = {};
+		Address.sin_len = sizeof(Address);
+		Address.sin_family = AF_INET;
+		Address.sin_addr.s_addr = htonl(INADDR_ANY);
+
+		socklen_t AddressSize = sizeof(Address);
+		if
+		(
+			bind(o_Socket.m_File, (sockaddr const *)&Address, sizeof(Address)) != 0
+			|| listen(o_Socket.m_File, 16) != 0
+			|| getsockname(o_Socket.m_File, (sockaddr *)&Address, &AddressSize) != 0
+		)
+		{
+			DMibError("Failed to listen on the wildcard address: {}"_f << strerror(errno));
+		}
+
+		o_Socket.m_Port = ntohs(Address.sin_port);
+	}
+
+	void fg_ListenOnUnixSocket(CTestListenSocket &o_Socket, CStr const &_Path)
+	{
+		sockaddr_un Address = {};
+		if (_Path.f_GetLen() >= sizeof(Address.sun_path))
+			DMibError("Socket path '{}' is too long"_f << _Path);
+
+		Address.sun_len = sizeof(Address);
+		Address.sun_family = AF_UNIX;
+		memcpy(Address.sun_path, _Path.f_GetStr(), _Path.f_GetLen());
+
+		if (CFile::fs_FileExists(_Path, EFileAttrib_File | EFileAttrib_Link))
+			CFile::fs_DeleteFile(_Path);
+
+		o_Socket.m_File = socket(AF_UNIX, SOCK_STREAM, 0);
+		if (o_Socket.m_File < 0)
+			DMibError("Failed to create a unix socket: {}"_f << strerror(errno));
+
+		if (bind(o_Socket.m_File, (sockaddr const *)&Address, sizeof(Address)) != 0)
+			DMibError("Failed to bind '{}': {}"_f << _Path << strerror(errno));
+
+		o_Socket.m_UnixPath = _Path;
+
+		if (listen(o_Socket.m_File, 16) != 0)
+			DMibError("Failed to listen on '{}': {}"_f << _Path << strerror(errno));
+	}
+
+	// Polls the listener for readiness for up to _TimeoutMilliseconds and polls for read readiness for up to 30 seconds before the first read.
+	// Adds the prefix "pong:" to the received data when replying.
+	// Returns the received data or a description of the failure.
+	CStr fg_AnswerOneConnection(int _ListenFile, int _TimeoutMilliseconds)
+	{
+		pollfd ListenPoll = {_ListenFile, POLLIN, 0};
+		if (poll(&ListenPoll, 1, _TimeoutMilliseconds) <= 0)
+			return "<no connection>";
+
+		int File = accept(_ListenFile, nullptr, nullptr);
+		if (File < 0)
+			return "<failed to accept: {}>"_f << strerror(errno);
+
+		auto CloseFile = g_OnScopeExit / [&]
+			{
+				if (close(File) != 0)
+					DMibConErrOut("Failed to close a test connection: {}\n", strerror(errno));
+			}
+		;
+
+		pollfd ReadPoll = {File, POLLIN, 0};
+		if (poll(&ReadPoll, 1, 30000) <= 0)
+			return "<no data>";
+
+		ch8 Buffer[256];
+		ssize_t nRead = read(File, Buffer, sizeof(Buffer));
+		if (nRead <= 0)
+			return "<failed to read>";
+
+		CStr Received(Buffer, umint(nRead));
+		CStr Reply = "pong:" + Received;
+		if (write(File, Reply.f_GetStr(), Reply.f_GetLen()) != ssize_t(Reply.f_GetLen()))
+			return "<failed to answer: {}>"_f << strerror(errno);
+
+		return Received;
+	}
+
+	// Accepts up to _nConnections, polling for readiness for up to _TimeoutMilliseconds before each blocking accept.
+	// The caller closes the returned descriptors.
+	TCVector<int> fg_AcceptConnections(int _ListenFile, umint _nConnections, int _TimeoutMilliseconds)
+	{
+		TCVector<int> Files;
+		while (Files.f_GetLen() < _nConnections)
+		{
+			pollfd ListenPoll = {_ListenFile, POLLIN, 0};
+			if (poll(&ListenPoll, 1, _TimeoutMilliseconds) <= 0)
+				break;
+
+			int File = accept(_ListenFile, nullptr, nullptr);
+			if (File < 0)
+				break;
+
+			Files.f_Insert(File);
+		}
+
+		return Files;
+	}
+
+	// Polls the listener for readiness for up to _TimeoutMilliseconds before accepting. Polls for read readiness for up to 30 seconds
+	// at a time until the peer ends its writes.
+	// The caller closes the returned descriptor. Returns -1 on failure.
+	int fg_AcceptUntilPeerEnds(int _ListenFile, int _TimeoutMilliseconds)
+	{
+		pollfd ListenPoll = {_ListenFile, POLLIN, 0};
+		if (poll(&ListenPoll, 1, _TimeoutMilliseconds) <= 0)
+			return -1;
+
+		int File = accept(_ListenFile, nullptr, nullptr);
+		if (File < 0)
+			return -1;
+
+		for (;;)
+		{
+			ch8 Buffer[256];
+			pollfd ReadPoll = {File, POLLIN, 0};
+			ssize_t nRead = poll(&ReadPoll, 1, 30000) > 0 ? read(File, Buffer, sizeof(Buffer)) : -1;
+			if (nRead == 0)
+				return File;
+
+			if (nRead < 0)
+			{
+				if (close(File) != 0)
+					DMibConErrOut("Failed to close a test connection: {}\n", strerror(errno));
+
+				return -1;
+			}
+		}
+	}
+
+	// Checks for a hangup before each 100 ms sleep until accumulated nominal sleep time reaches _TimeoutMilliseconds.
+	// Write-only polling reports a hangup after the peer closes the connection. A write shutdown alone leaves the peer open.
+	bool fg_WaitForPeerClose(int _File, int _TimeoutMilliseconds)
+	{
+		for (int Waited = 0; Waited < _TimeoutMilliseconds; Waited += 100)
+		{
+			pollfd WritePoll = {_File, POLLOUT, 0};
+			if (poll(&WritePoll, 1, 0) > 0 && (WritePoll.revents & POLLHUP))
+				return true;
+
+			usleep(100000);
+		}
+
+		return false;
+	}
+
+	struct CThroughput
+	{
+		CStr f_Format() const;
+
+		CStr m_Error; // An empty string indicates a complete transfer.
+		uint64 m_nBytes = 0;
+		fp64 m_Seconds = 0.0;
+	};
+
+	CStr CThroughput::f_Format() const
+	{
+		CStr Result = "{} MiB in {fe2} s, {fe1} MiB/s"_f << (m_nBytes / (1024 * 1024)) << m_Seconds << (m_Seconds > 0.0 ? fp64(m_nBytes) / (1024.0 * 1024.0) / m_Seconds : 0.0);
+
+		if (!m_Error.f_IsEmpty())
+			Result += " ({})"_f << m_Error;
+
+		return Result;
+	}
+
+	// Writes _nBytes. The 30-second timeout bounds each readiness poll. A blocking write can extend the wait.
+	// Returns false if polling fails or times out, or if a write fails without retry.
+	bool fg_WriteBytes(int _File, uint64 _nBytes)
+	{
+		TCVector<uint8> Buffer;
+		Buffer.f_SetLen(1024 * 1024);
+		NMemory::fg_MemClear(Buffer.f_GetArray(), Buffer.f_GetLen());
+
+		for (uint64 nWritten = 0; nWritten < _nBytes;)
+		{
+			pollfd WritePoll = {_File, POLLOUT, 0};
+			if (poll(&WritePoll, 1, 30000) <= 0)
+				return false;
+
+			ssize_t nSent = write(_File, Buffer.f_GetArray(), umint(fg_Min(_nBytes - nWritten, uint64(Buffer.f_GetLen()))));
+			if (nSent < 0)
+			{
+				if (errno == EINTR || errno == EAGAIN)
+					continue;
+
+				return false;
+			}
+
+			nWritten += uint64(nSent);
+		}
+
+		return true;
+	}
+
+	// Reads until EOF or _nMaxBytes, with a 30-second timeout for each readiness poll. Returns the bytes read even on failure.
+	// Starts o_Stopwatch on the first byte if it has not started. Sets o_Error if a poll fails or times out, or a read fails without retry.
+	uint64 fg_ReadUntilEnd(int _File, uint64 _nMaxBytes, NTime::CStopwatch &o_Stopwatch, CStr &o_Error)
+	{
+		TCVector<uint8> Buffer;
+		Buffer.f_SetLen(1024 * 1024);
+
+		uint64 nRead = 0;
+		while (nRead < _nMaxBytes)
+		{
+			pollfd ReadPoll = {_File, POLLIN, 0};
+			if (poll(&ReadPoll, 1, 30000) <= 0)
+			{
+				o_Error = "timed out reading";
+				break;
+			}
+
+			ssize_t nReceived = read(_File, Buffer.f_GetArray(), umint(fg_Min(_nMaxBytes - nRead, uint64(Buffer.f_GetLen()))));
+			if (nReceived < 0)
+			{
+				if (errno == EINTR || errno == EAGAIN)
+					continue;
+
+				o_Error = "failed to read: {}"_f << strerror(errno);
+				break;
+			}
+
+			if (nReceived == 0)
+				break;
+
+			if (!o_Stopwatch.f_IsValid())
+				o_Stopwatch.f_Start();
+
+			nRead += uint64(nReceived);
+		}
+
+		return nRead;
+	}
+
+	// Polls the listener for readiness for up to _TimeoutMilliseconds before a blocking accept. A successful transfer ends at EOF after
+	// exactly _nBytes. Timing starts at the first positive read. An empty transfer reports zero seconds.
+	// Reading one extra byte detects excess data without waiting for EOF.
+	CThroughput fg_MeasureReceiveFromAccepted(int _ListenFile, uint64 _nBytes, int _TimeoutMilliseconds)
+	{
+		CThroughput Result;
+
+		pollfd ListenPoll = {_ListenFile, POLLIN, 0};
+		if (poll(&ListenPoll, 1, _TimeoutMilliseconds) <= 0)
+		{
+			Result.m_Error = "no connection";
+			return Result;
+		}
+
+		int File = accept(_ListenFile, nullptr, nullptr);
+		if (File < 0)
+		{
+			Result.m_Error = "failed to accept: {}"_f << strerror(errno);
+			return Result;
+		}
+
+		auto CloseFile = g_OnScopeExit / [&]
+			{
+				if (close(File) != 0)
+					DMibConErrOut("Failed to close a test connection: {}\n", strerror(errno));
+			}
+		;
+
+		NTime::CStopwatch Stopwatch;
+		Result.m_nBytes = fg_ReadUntilEnd(File, _nBytes + 1, Stopwatch, Result.m_Error);
+		Result.m_Seconds = Stopwatch.f_IsValid() ? Stopwatch.f_GetTime() : 0.0;
+
+		if (Result.m_Error.f_IsEmpty() && Result.m_nBytes != _nBytes)
+			Result.m_Error = "received {} bytes"_f << Result.m_nBytes;
+
+		return Result;
+	}
+
+	// Polls for listener readiness for up to _TimeoutMilliseconds before accepting a connection and writing _nBytes. Expects DONE= followed by _nBytes.
+	// The reply read can end at EOF, a read error or the reply buffer limit.
+	// Measures from just after accept until the reply read finishes.
+	CThroughput fg_MeasureSendToAccepted(int _ListenFile, uint64 _nBytes, int _TimeoutMilliseconds)
+	{
+		CThroughput Result;
+
+		pollfd ListenPoll = {_ListenFile, POLLIN, 0};
+		if (poll(&ListenPoll, 1, _TimeoutMilliseconds) <= 0)
+		{
+			Result.m_Error = "no connection";
+			return Result;
+		}
+
+		int File = accept(_ListenFile, nullptr, nullptr);
+		if (File < 0)
+		{
+			Result.m_Error = "failed to accept: {}"_f << strerror(errno);
+			return Result;
+		}
+
+		auto CloseFile = g_OnScopeExit / [&]
+			{
+				if (close(File) != 0)
+					DMibConErrOut("Failed to close a test connection: {}\n", strerror(errno));
+			}
+		;
+
+		NTime::CStopwatch Stopwatch(true);
+
+		if (!fg_WriteBytes(File, _nBytes))
+		{
+			Result.m_Error = "failed to write: {}"_f << strerror(errno);
+			return Result;
+		}
+
+		Result.m_nBytes = _nBytes;
+
+		ch8 Reply[64];
+		umint nReply = 0;
+		for (;;)
+		{
+			pollfd ReadPoll = {File, POLLIN, 0};
+			if (poll(&ReadPoll, 1, 30000) <= 0)
+			{
+				Result.m_Error = "timed out waiting for the answer";
+				return Result;
+			}
+
+			ssize_t nReceived = read(File, Reply + nReply, sizeof(Reply) - 1 - nReply);
+			if (nReceived <= 0)
+				break;
+
+			nReply += umint(nReceived);
+			if (nReply == sizeof(Reply) - 1)
+				break;
+		}
+
+		Result.m_Seconds = Stopwatch.f_GetTime();
+
+		CStr Answer(Reply, nReply);
+		if (Answer != CStr("DONE={}"_f << _nBytes))
+			Result.m_Error = "answered '{}'"_f << Answer;
+
+		return Result;
+	}
+
+	// Retries failed connects to allow the guest listener to start. The 30-second budget covers sleeps only and blocking connects can
+	// extend the wait. The caller closes the returned descriptor. Returns -1 on failure.
+	int fg_ConnectTCP(CStr const &_Address, uint16 _Port)
+	{
+		sockaddr_in Address = {};
+		Address.sin_len = sizeof(Address);
+		Address.sin_family = AF_INET;
+		Address.sin_port = htons(_Port);
+		if (inet_pton(AF_INET, _Address.f_GetStr(), &Address.sin_addr) != 1)
+			return -1;
+
+		for (umint iAttempt = 0; iAttempt < 300; ++iAttempt)
+		{
+			int File = socket(AF_INET, SOCK_STREAM, 0);
+			if (File < 0)
+				return -1;
+
+			if (connect(File, (sockaddr const *)&Address, sizeof(Address)) == 0)
+				return File;
+
+			if (close(File) != 0)
+				DMibConErrOut("Failed to close a test connection: {}\n", strerror(errno));
+
+			usleep(100000);
+		}
+
+		return -1;
+	}
+
+	// Times from a successful connect through the write and the reply read. Success requires writing _nBytes, shutting down the local
+	// write side and receiving EOF without reply data.
+	CThroughput fg_MeasureSendToGuest(CStr const &_Address, uint16 _Port, uint64 _nBytes)
+	{
+		CThroughput Result;
+
+		int File = fg_ConnectTCP(_Address, _Port);
+		if (File < 0)
+		{
+			Result.m_Error = "failed to connect";
+			return Result;
+		}
+
+		auto CloseFile = g_OnScopeExit / [&]
+			{
+				if (close(File) != 0)
+					DMibConErrOut("Failed to close a test connection: {}\n", strerror(errno));
+			}
+		;
+
+		NTime::CStopwatch Stopwatch(true);
+
+		if (!fg_WriteBytes(File, _nBytes) || shutdown(File, SHUT_WR) != 0)
+		{
+			Result.m_Error = "failed to write: {}"_f << strerror(errno);
+			return Result;
+		}
+
+		Result.m_nBytes = _nBytes;
+
+		NTime::CStopwatch ReadStopwatch;
+		if (fg_ReadUntilEnd(File, 1, ReadStopwatch, Result.m_Error) != 0)
+			Result.m_Error = "the guest answered";
+
+		Result.m_Seconds = Stopwatch.f_GetTime();
+
+		return Result;
+	}
+
+	// The guest must send exactly _nBytes and then end its writes. A nonempty successful receive is timed from the first positive read to EOF.
+	// An empty transfer reports zero seconds. Reading one extra byte detects excess data without waiting for EOF.
+	CThroughput fg_MeasureReceiveFromGuest(CStr const &_Address, uint16 _Port, uint64 _nBytes)
+	{
+		CThroughput Result;
+
+		int File = fg_ConnectTCP(_Address, _Port);
+		if (File < 0)
+		{
+			Result.m_Error = "failed to connect";
+			return Result;
+		}
+
+		auto CloseFile = g_OnScopeExit / [&]
+			{
+				if (close(File) != 0)
+					DMibConErrOut("Failed to close a test connection: {}\n", strerror(errno));
+			}
+		;
+
+		NTime::CStopwatch Stopwatch;
+		Result.m_nBytes = fg_ReadUntilEnd(File, _nBytes + 1, Stopwatch, Result.m_Error);
+		Result.m_Seconds = Stopwatch.f_IsValid() ? Stopwatch.f_GetTime() : 0.0;
+
+		if (Result.m_Error.f_IsEmpty() && Result.m_nBytes != _nBytes)
+			Result.m_Error = "received {} bytes"_f << Result.m_nBytes;
+
+		return Result;
+	}
+
+	// Returns a non-loopback host IPv4 address outside the guest network, or an empty string if there is none.
+	CStr fg_GetOtherHostAddress(CStr const &_GuestAddress)
+	{
+		CStr GuestPrefix = _GuestAddress.f_Left(_GuestAddress.f_FindCharReverse('.') + 1);
+
+		ifaddrs *pAddresses = nullptr;
+		if (getifaddrs(&pAddresses) != 0)
+			return {};
+
+		CStr Result;
+		for (ifaddrs *pAddress = pAddresses; pAddress && Result.f_IsEmpty(); pAddress = pAddress->ifa_next)
+		{
+			if (!pAddress->ifa_addr || pAddress->ifa_addr->sa_family != AF_INET || (pAddress->ifa_flags & IFF_LOOPBACK))
+				continue;
+
+			ch8 Buffer[INET_ADDRSTRLEN];
+			if (!inet_ntop(AF_INET, &((sockaddr_in const *)pAddress->ifa_addr)->sin_addr, Buffer, sizeof(Buffer)))
+				continue;
+
+			CStr Address(Buffer);
+			if (!Address.f_StartsWith(GuestPrefix))
+				Result = Address;
+		}
+
+		freeifaddrs(pAddresses);
+		return Result;
+	}
+#endif
 }
 
 using namespace NTestVirtualizationVM;
@@ -573,7 +1052,6 @@ void CVirtualization_VirtualMachine_Tests::f_DoTests()
 
 			NTest::fg_TestAddCleanupPath(LinkRoot);
 
-			// Startup must resolve .. before following the link, as image creation does, so the bundle it reads is in LinkRoot / "Bundle"
 			CFile::fs_CreateDirectory(LinkRoot / "Target/Deep");
 			CFile::fs_CreateDirectory(LinkRoot / "Bundle");
 			CFile::fs_WriteStringToFile(LinkRoot / "Bundle/HardwareModel", "Invalid", false);
@@ -624,6 +1102,130 @@ void CVirtualization_VirtualMachine_Tests::f_DoTests()
 		co_return {};
 	};
 
+#ifdef DPlatformFamily_macOS
+	DMibTestSuite("Guest Host Socket Forwarder") -> TCFuture<void>
+	{
+		// The build directory can exceed sun_path. Use a short temporary path and include a deployment hash to keep sockets distinct.
+		CStr ProgramDirectory = CFile::fs_GetProgramDirectory();
+		CStr Directory = CFile::fs_GetRawTemporaryDirectory() / ("TestVirtFwd_{}"_f << fg_StrHash(ProgramDirectory.f_GetStr(), umint(ProgramDirectory.f_GetLen())));
+		if (CFile::fs_FileExists(Directory, EFileAttrib_Directory))
+			CFile::fs_DeleteDirectoryRecursive(Directory, true);
+
+		NTest::fg_TestAddCleanupPath(Directory);
+		CFile::fs_CreateDirectory(Directory);
+
+		CStr SocketPath = Directory / "Forward.sock";
+
+		TCActor<CGuestHostSocketForwarder> Replacement;
+
+		{
+			DMibTestPath("Replaced Forwarder Keeps The Replacement Socket");
+
+			TCActor<CGuestHostSocketForwarder> Replaced = CGuestHostSocketForwarder::fs_Start(SocketPath, 1);
+			Replacement = CGuestHostSocketForwarder::fs_Start(SocketPath, 1);
+
+			struct stat ReplacementStat = {};
+			DMibAssert(lstat(SocketPath.f_GetStr(), &ReplacementStat), ==, 0);
+
+			co_await fg_Move(Replaced).f_Destroy();
+
+			struct stat AfterStat = {};
+			DMibAssert(lstat(SocketPath.f_GetStr(), &AfterStat), ==, 0);
+			DMibExpect(AfterStat.st_ino, ==, ReplacementStat.st_ino);
+		}
+
+		{
+			DMibTestPath("Socket Mode");
+
+			struct stat SocketStat = {};
+			DMibAssert(lstat(SocketPath.f_GetStr(), &SocketStat), ==, 0);
+			DMibExpectTrue(S_ISSOCK(SocketStat.st_mode));
+			DMibExpect(SocketStat.st_mode & 0777, ==, mode_t(0666));
+		}
+
+		{
+			DMibTestPath("Unreachable Host Port Closes The Connection");
+
+			// The local client connects to the forwarder, which closes that connection when it cannot connect to the host virtio port.
+			int File = socket(AF_UNIX, SOCK_STREAM, 0);
+			DMibAssert(File, >=, 0);
+
+			auto CloseFile = g_OnScopeExit / [&]
+				{
+					if (close(File) != 0)
+						DMibConErrOut("Failed to close a test connection: {}\n", strerror(errno));
+				}
+			;
+
+			sockaddr_un Address = {};
+			Address.sun_len = sizeof(Address);
+			Address.sun_family = AF_UNIX;
+			memcpy(Address.sun_path, SocketPath.f_GetStr(), SocketPath.f_GetLen());
+			DMibAssert(connect(File, (sockaddr const *)&Address, sizeof(Address)), ==, 0);
+
+			auto BlockingActorCheckout = fg_BlockingActor();
+			bool bClosed = co_await
+				(
+					g_Dispatch(BlockingActorCheckout) / [File]() -> bool
+					{
+						return fg_WaitForPeerClose(File, 30000);
+					}
+				)
+			;
+			DMibExpectTrue(bClosed);
+		}
+
+		{
+			DMibTestPath("Stopped Forwarder Removes Its Socket");
+
+			co_await fg_Move(Replacement).f_Destroy();
+
+			struct stat AfterStat = {};
+			DMibExpect(lstat(SocketPath.f_GetStr(), &AfterStat), !=, 0);
+		}
+
+		{
+			DMibTestPath("Path That Is Not A Socket");
+
+			CStr FilePath = Directory / "NotASocket";
+			CFile::fs_WriteStringToFile(FilePath, "data", false);
+
+			CStr Error;
+			try
+			{
+				CGuestHostSocketForwarder::fs_Start(FilePath, 1);
+			}
+			catch (NException::CException const &_Exception)
+			{
+				Error = _Exception.f_GetErrorStr();
+			}
+
+			DMibExpect(Error, ==, CStr("'{}' exists and is not a socket"_f << FilePath));
+			DMibExpect(CFile::fs_ReadStringFromFile(FilePath, false), ==, "data");
+		}
+
+		co_return {};
+	};
+
+	// Run this helper in the macOS guest with the forwarding environment variables. A file named by appending .stop to the socket path
+	// signals the helper to exit.
+	DMibTestSuite("Guest Forwarder Helper") -> TCFuture<void>
+	{
+		CStr SocketPath = fg_GetSys()->f_GetEnvironmentVariable("MalterlibTestGuestForwarderSocket");
+		if (SocketPath.f_IsEmpty())
+			co_return {};
+
+		uint32 HostPort = fg_GetSys()->f_GetEnvironmentVariable("MalterlibTestGuestForwarderPort").f_ToInt(uint32(0));
+		TCActor<CGuestHostSocketForwarder> Forwarder = CGuestHostSocketForwarder::fs_Start(SocketPath, HostPort);
+		auto ForwarderDestroy = co_await fg_AsyncDestroy(Forwarder);
+
+		for (umint iWait = 0; iWait < 6000 && !CFile::fs_FileExists(SocketPath + ".stop"); ++iWait)
+			co_await fg_Timeout(0.1);
+
+		co_return {};
+	};
+#endif
+
 	DMibTestSuite("Create Image Errors") -> TCFuture<void>
 	{
 		CStr BundleDirectory = CFile::fs_GetProgramDirectory() / "TestVirtualization_CreateImageErrors";
@@ -654,7 +1256,7 @@ void CVirtualization_VirtualMachine_Tests::f_DoTests()
 			DMibExpectFalse((bool)EmptyResult);
 		}
 
-		// The parameter errors are only reported once virtualization is known to be available
+		// Image creation reports availability errors before validating parameters.
 		if (!fg_IsVirtualizationBackendAvailable(EVirtualizationBackend_MacOSVirtualization))
 			co_return {};
 
@@ -912,9 +1514,11 @@ void CVirtualization_VirtualMachine_Tests::f_DoTests()
 		co_return {};
 	};
 
-	DMibTestSuite("Shared Folder Ownership") -> TCFuture<void>
+	// A host can run at most two macOS guests. Share one provisioned guest so a parallel install can use the other slot.
+	DMibTestSuite("Provisioned Guest") -> TCFuture<void>
 	{
-		// Provisioning needs macOS 27 on the host and the guest, while the install suite's restore image can be older
+		// Provisioning requires macOS 27 on the host and guest, above the macOS 26 host requirement for isolated networking.
+		// A separate restore image lets the Create Guest Image suite boot an older guest without provisioning.
 		CStr RestoreImage = fg_GetSys()->f_GetEnvironmentVariable("MalterlibTestMacOSProvisioningRestoreImage");
 		if (RestoreImage.f_IsEmpty())
 			co_return {};
@@ -922,69 +1526,22 @@ void CVirtualization_VirtualMachine_Tests::f_DoTests()
 		if (!fg_IsVirtualizationBackendAvailable(EVirtualizationBackend_MacOSVirtualization))
 			co_return {};
 
+#ifdef DPlatformFamily_macOS
 		CStr const User = "mibtest";
 		CStr const Password = "mibtestpw1";
 		CStr const MACAddress = "0a:6d:69:62:74:01";
+		constexpr uint32 c_ForwardedPort = 5000;
+		constexpr uint32 c_MaxForwardConnections = 3;
+		constexpr uint64 c_nMiB = 512;
+		constexpr uint64 c_nBytes = c_nMiB * 1024 * 1024;
 
 		CStr BundleDirectory = CFile::fs_GetProgramDirectory() / "TestVirtualization_SharedFolderGuest";
 
-		// An install cut short by the process exiting can leave a full size disk image, so only this marker shows that the install completed.
-		// It names the restore image the guest was installed from, so that selecting another image installs that one
-		CStr InstalledMarker = BundleDirectory / "TestInstallComplete";
-
-		struct CCachedGuest
-		{
-			CStr m_RestoreImageIdentity;
-			bool m_bInstalled = false;
-		};
-
-		CCachedGuest CachedGuest;
-		{
-			auto BlockingActorCheckout = fg_BlockingActor();
-
-			CachedGuest = co_await
-				(
-					g_Dispatch(BlockingActorCheckout) / [BundleDirectory, InstalledMarker, RestoreImage]() -> CCachedGuest
-					{
-						CCachedGuest Result;
-						Result.m_RestoreImageIdentity
-							= "{}\n{}\n{}"_f
-							<< CFile::fs_GetExpandedPath(RestoreImage)
-							<< CFile::fs_GetFileSize(RestoreImage)
-							<< NTime::CTimeConvert(CFile::fs_GetWriteTime(RestoreImage)).f_UnixSeconds()
-						;
-						Result.m_bInstalled = CFile::fs_FileExists(InstalledMarker) && CFile::fs_ReadStringFromFile(InstalledMarker, true) == Result.m_RestoreImageIdentity;
-
-						if (!Result.m_bInstalled && CFile::fs_FileExists(BundleDirectory, EFileAttrib_Directory))
-							CFile::fs_DeleteDirectoryRecursive(BundleDirectory, true);
-
-						return Result;
-					}
-				)
-			;
-		}
-
-		if (!CachedGuest.m_bInstalled)
+		if (!co_await fg_IsCachedGuestInstalled(BundleDirectory, RestoreImage))
 		{
 			DMibTestPath("Install");
 
-			CMacOSVMImageCreateParams Params;
-			Params.m_BundleDirectory = BundleDirectory;
-			Params.m_RestoreImagePath = RestoreImage;
-			Params.m_DiskSizeGB = 48;
-
-			co_await fg_CreateMacOSVMImage(fg_Move(Params)).f_Timeout(g_InstallTimeout, "Timed out installing the guest");
-
-			auto BlockingActorCheckout = fg_BlockingActor();
-
-			co_await
-				(
-					g_Dispatch(BlockingActorCheckout) / [InstalledMarker, RestoreImageIdentity = CachedGuest.m_RestoreImageIdentity]()
-					{
-						CFile::fs_WriteStringToFile(InstalledMarker, RestoreImageIdentity, false);
-					}
-				)
-			;
+			co_await fg_InstallCachedGuest(BundleDirectory, RestoreImage);
 		}
 
 		CStr ShareA = CFile::fs_GetProgramDirectory() / "TestVirtualization_ShareA";
@@ -1013,11 +1570,27 @@ void CVirtualization_VirtualMachine_Tests::f_DoTests()
 			;
 		}
 
+		// The build directory can exceed the 104-byte sun_path, which includes the terminating NUL. Use a temporary path with a deployment
+		// hash to keep sockets from different builds distinct.
+		CStr ProgramDirectory = CFile::fs_GetProgramDirectory();
+		CStr ForwardSocketPath
+			= CFile::fs_GetRawTemporaryDirectory() / ("TestVirtualization_Forward_{}.socket"_f << fg_StrHash(ProgramDirectory.f_GetStr(), umint(ProgramDirectory.f_GetLen())))
+		;
+
+		CTestListenSocket HostListen;
+		fg_ListenOnAllInterfaces(HostListen);
+
+		CTestListenSocket ForwardListen;
+		fg_ListenOnUnixSocket(ForwardListen, ForwardSocketPath);
+
 		CVirtualMachineConfig Config;
 		Config.m_BundleDirectory = BundleDirectory;
 		Config.m_MACAddress = MACAddress;
 		Config.m_SharedFolders["MibShareA"] = ShareA;
 		Config.m_SharedFolders["MibShareB"] = ShareB;
+		Config.m_Network = EVirtualMachineNetwork_Isolated;
+		Config.m_HostSocketForwards.f_Insert({.m_Port = c_ForwardedPort, .m_SocketPath = ForwardSocketPath});
+		Config.m_MaxHostSocketForwardConnections = c_MaxForwardConnections;
 
 		Config.m_bGraphics = true;
 
@@ -1038,42 +1611,16 @@ void CVirtualization_VirtualMachine_Tests::f_DoTests()
 			co_await fg_StartRetryingAuxiliaryStorageLock(Machine, 600.0 * NMib::NTest::gc_TimeoutMultiplier);
 		}
 
-		CStr Target;
+		CStr GuestAddress = co_await Machine(&CVirtualMachineActor::f_GetGuestAddress).f_Timeout(g_Timeout, "Timed out getting the guest address");
+		DMibAssertFalse(GuestAddress.f_IsEmpty());
+
+		CStr GatewayAddress = GuestAddress.f_Left(GuestAddress.f_FindCharReverse('.')) + ".1";
+		CStr Target = fg_Format("{}@{}", User, GuestAddress);
 
 		{
-			DMibTestPath("Reach Guest");
+			DMibTestPath("Host Reaches Guest");
 
-			// The first boot provisions the guest before SSH accepts connections
-			bool bReady = false;
-			for (umint Attempt = 0; Attempt < 240 && !bReady; ++Attempt)
-			{
-				if (Attempt)
-					co_await fg_Timeout(5.0);
-
-				CStr GuestIP;
-				{
-					auto BlockingActorCheckout = fg_BlockingActor();
-
-					GuestIP = co_await
-						(
-							g_Dispatch(BlockingActorCheckout) / [MACAddress]()
-							{
-								return fg_FindDHCPLease(MACAddress);
-							}
-						)
-					;
-				}
-
-				if (GuestIP.f_IsEmpty())
-					continue;
-
-				Target = fg_Format("{}@{}", User, GuestIP);
-
-				auto Result = co_await fg_RunGuestSSH(CallbackActor, Target, Password, "echo MibReady", {}, 30.0).f_Wrap();
-				if (Result && Result->m_ExitCode == 0 && Result->m_Output.f_Find("MibReady") >= 0)
-					bReady = true;
-			}
-
+			bool bReady = co_await fg_WaitForGuestSSH(CallbackActor, Target, Password);
 			DMibExpectTrue(bReady);
 			if (!bReady)
 				co_return {};
@@ -1279,11 +1826,516 @@ void CVirtualization_VirtualMachine_Tests::f_DoTests()
 			DMibConOut("SharedFolderOwnership [host sees write-test.txt]: '{}'\n", CStr(WriteTest.f_Trim()));
 		}
 
-		{
-			DMibTestPath("Stop");
+		auto fConnectScript = [](uint32 _Port) -> CStr
+			{
+				return "/usr/bin/perl -e 'use Socket; socket(my $S, 40, SOCK_STREAM, 0) or die \"socket: $!\\n\";"
+					" connect($S, pack(\"CCSLL\", 12, 40, 0, {}, 2)) or die \"connect: $!\\n\";"
+					" syswrite($S, \"ping\"); my $R = \"\"; my $B; $R .= $B while sysread($S, $B, 100); print \"REPLY=$R\\n\";'"_f
+					<< _Port
+				;
+			}
+		;
 
-			co_await Machine(&CVirtualMachineActor::f_Stop).f_Timeout(120.0 * NMib::NTest::gc_TimeoutMultiplier, "Timed out stopping the guest");
+		{
+			DMibTestPath("Virtio Socket Forward");
+
+			auto BlockingActorCheckout = fg_BlockingActor();
+			TCFuture<CStr> AnswerFuture =
+				(
+					g_Dispatch(BlockingActorCheckout) / [ListenFile = ForwardListen.m_File]() -> CStr
+					{
+						return fg_AnswerOneConnection(ListenFile, 120000);
+					}
+				)
+				.f_Call()
+			;
+
+			// Forwarding must work when the provisioned account connects without sudo.
+			auto Result = co_await fg_RunGuestSSH(CallbackActor, Target, Password, fConnectScript(c_ForwardedPort), {}, 60.0).f_Wrap();
+			CStr Received = co_await fg_Move(AnswerFuture);
+
+			DMibExpect(Received, ==, "ping");
+			DMibAssert(Result ? CStr() : Result.f_GetExceptionStr(), ==, "");
+			DMibExpect(CStr(Result->m_Output.f_Trim()), ==, "REPLY=pong:ping");
 		}
+
+		{
+			DMibTestPath("Throughput");
+
+			constexpr uint16 c_ToGuestPort = 5101;
+			constexpr uint16 c_FromGuestPort = 5102;
+
+			auto BlockingActorCheckout = fg_BlockingActor();
+
+			CStr ConnectVirtio
+				= "use Socket; socket(my $S, 40, SOCK_STREAM, 0) or die \"socket: $!\\n\"; connect($S, pack(\"CCSLL\", 12, 40, 0, {}, 2)) or die \"connect: $!\\n\";"_f << c_ForwardedPort
+			;
+
+			{
+				DMibTestPath("Forwarded Socket From Guest");
+
+				TCFuture<CThroughput> MeasureFuture =
+					(
+						g_Dispatch(BlockingActorCheckout) / [ListenFile = ForwardListen.m_File]() -> CThroughput
+						{
+							return fg_MeasureReceiveFromAccepted(ListenFile, c_nBytes, 60000);
+						}
+					)
+					.f_Call()
+				;
+
+				CStr Script = "/usr/bin/perl -e '{} my $B = \"x\" x 1048576; print $S $B for 1..{}; close($S) or die \"close: $!\\n\"; print \"SENT\\n\";'"_f << ConnectVirtio << c_nMiB;
+				auto Result = co_await fg_RunGuestSSH(CallbackActor, Target, Password, Script, {}, 120.0).f_Wrap();
+				CThroughput Throughput = co_await fg_Move(MeasureFuture);
+
+				DMibConOut("Throughput [forwarded socket, guest to host]: {}\n", Throughput.f_Format());
+				DMibAssert(Result ? CStr() : Result.f_GetExceptionStr(), ==, "");
+				DMibExpect(CStr(Result->m_Output.f_Trim()), ==, "SENT");
+				DMibExpect(Throughput.m_Error, ==, "");
+			}
+
+			{
+				DMibTestPath("Forwarded Socket To Guest");
+
+				TCFuture<CThroughput> MeasureFuture =
+					(
+						g_Dispatch(BlockingActorCheckout) / [ListenFile = ForwardListen.m_File]() -> CThroughput
+						{
+							return fg_MeasureSendToAccepted(ListenFile, c_nBytes, 60000);
+						}
+					)
+					.f_Call()
+				;
+
+				CStr Script
+					= "/usr/bin/perl -e '{} my $N = 0; my $R; $N += length($R) while $N < {} && sysread($S, $R, 1048576); syswrite($S, \"DONE=$N\"); close($S); print \"READ=$N\\n\";'"_f
+					<< ConnectVirtio
+					<< c_nBytes
+				;
+				auto Result = co_await fg_RunGuestSSH(CallbackActor, Target, Password, Script, {}, 120.0).f_Wrap();
+				CThroughput Throughput = co_await fg_Move(MeasureFuture);
+
+				DMibConOut("Throughput [forwarded socket, host to guest]: {}\n", Throughput.f_Format());
+				DMibAssert(Result ? CStr() : Result.f_GetExceptionStr(), ==, "");
+				DMibExpect(CStr(Result->m_Output.f_Trim()), ==, CStr("READ={}"_f << c_nBytes));
+				DMibExpect(Throughput.m_Error, ==, "");
+			}
+
+			{
+				DMibTestPath("Isolated Network");
+
+				CStr Listen = "use Socket; socket(my $L, PF_INET, SOCK_STREAM, 0) or die; setsockopt($L, SOL_SOCKET, SO_REUSEADDR, 1); bind($L, sockaddr_in({}, INADDR_ANY)) or die;"
+					" listen($L, 1) or die; accept(my $C, $L) or die;"
+				;
+				CStr Command = "nohup /usr/bin/perl -e '{} my $R; 1 while sysread($C, $R, 1048576); close($C);' >/dev/null 2>&1 &"
+					" nohup /usr/bin/perl -e '{} my $B = \"x\" x 1048576; print $C $B for 1..{}; close($C);' >/dev/null 2>&1 &"
+					" echo MibListening"_f
+					<< CStr(Listen.f_Replace("{}", CStr::fs_ToStr(c_ToGuestPort)))
+					<< CStr(Listen.f_Replace("{}", CStr::fs_ToStr(c_FromGuestPort)))
+					<< c_nMiB
+				;
+
+				auto Result = co_await fg_RunGuestSSH(CallbackActor, Target, Password, Command, {}, 60.0).f_Wrap();
+				DMibAssert(Result ? CStr() : Result.f_GetExceptionStr(), ==, "");
+				DMibExpect(CStr(Result->m_Output.f_Trim()), ==, "MibListening");
+
+				CThroughput ToGuest = co_await
+					(
+						g_Dispatch(BlockingActorCheckout) / [GuestAddress]() -> CThroughput
+						{
+							return fg_MeasureSendToGuest(GuestAddress, c_ToGuestPort, c_nBytes);
+						}
+					)
+				;
+				DMibConOut("Throughput [isolated network, host to guest]: {}\n", ToGuest.f_Format());
+				DMibExpect(ToGuest.m_Error, ==, "");
+
+				CThroughput FromGuest = co_await
+					(
+						g_Dispatch(BlockingActorCheckout) / [GuestAddress]() -> CThroughput
+						{
+							return fg_MeasureReceiveFromGuest(GuestAddress, c_FromGuestPort, c_nBytes);
+						}
+					)
+				;
+				DMibConOut("Throughput [isolated network, guest to host]: {}\n", FromGuest.f_Format());
+				DMibExpect(FromGuest.m_Error, ==, "");
+			}
+		}
+
+		{
+			DMibTestPath("Guest Forwarder");
+
+			auto BlockingActorCheckout = fg_BlockingActor();
+			co_await
+				(
+					g_Dispatch(BlockingActorCheckout) / [ShareA]()
+					{
+						CFile::fs_CopyFile(CFile::fs_GetProgramPath(), ShareA / "GuestForwarder");
+					}
+				)
+			;
+
+			CStr CopyCommand = "mount | grep -q \" on /opt/mibta \" || (mkdir -p /opt/mibta && /sbin/mount_virtiofs MibShareA /opt/mibta);"
+				" rm -rf /tmp/mibfwd && mkdir /tmp/mibfwd && cp /opt/mibta/GuestForwarder /tmp/mibfwd/ && chown -R {} /tmp/mibfwd && echo MibCopied"_f
+				<< User
+			;
+			CStrIO PasswordInput;
+			PasswordInput += Password + "\n";
+			auto CopyResult = co_await fg_RunGuestSSH(CallbackActor, Target, Password, "sudo -S -p '' sh -c '{}'"_f << CopyCommand, fg_Move(PasswordInput), 60.0).f_Wrap();
+			DMibAssert(CopyResult ? CStr(CopyResult->m_Output.f_Trim()) : CopyResult.f_GetExceptionStr(), ==, "MibCopied");
+
+			CStr StartCommand = "cd /tmp/mibfwd && MalterlibTestGuestForwarderSocket=/tmp/mibfwd/Forward.sock MalterlibTestGuestForwarderPort={} nohup ./GuestForwarder"
+				" --test --paths '[\"Malterlib/Virtualization/Virtualization/VirtualMachine/Guest Forwarder Helper\"]' >Helper.log 2>&1 &"
+				" for i in $(seq 300); do [ -S /tmp/mibfwd/Forward.sock ] && break; sleep 0.1; done; [ -S /tmp/mibfwd/Forward.sock ] && echo MibForwarding"_f
+				<< c_ForwardedPort
+			;
+			auto StartResult = co_await fg_RunGuestSSH(CallbackActor, Target, Password, StartCommand, {}, 60.0).f_Wrap();
+			DMibAssert(StartResult ? CStr(StartResult->m_Output.f_Trim()) : StartResult.f_GetExceptionStr(), ==, "MibForwarding");
+
+			CStr ConnectUnix
+				= "use Socket; socket(my $S, PF_UNIX, SOCK_STREAM, 0) or die \"socket: $!\\n\"; connect($S, sockaddr_un(\"/tmp/mibfwd/Forward.sock\")) or die \"connect: $!\\n\";"
+			;
+
+			{
+				DMibTestPath("From Guest");
+
+				TCFuture<CThroughput> MeasureFuture =
+					(
+						g_Dispatch(BlockingActorCheckout) / [ListenFile = ForwardListen.m_File]() -> CThroughput
+						{
+							return fg_MeasureReceiveFromAccepted(ListenFile, c_nBytes, 60000);
+						}
+					)
+					.f_Call()
+				;
+
+				CStr Script = "/usr/bin/perl -e '{} my $B = \"x\" x 1048576; print $S $B for 1..{}; close($S) or die \"close: $!\\n\"; print \"SENT\\n\";'"_f << ConnectUnix << c_nMiB;
+				auto Result = co_await fg_RunGuestSSH(CallbackActor, Target, Password, Script, {}, 120.0).f_Wrap();
+				CThroughput Throughput = co_await fg_Move(MeasureFuture);
+
+				DMibConOut("Throughput [guest forwarder, guest to host]: {}\n", Throughput.f_Format());
+				DMibExpect(Result ? CStr(Result->m_Output.f_Trim()) : Result.f_GetExceptionStr(), ==, "SENT");
+				DMibExpect(Throughput.m_Error, ==, "");
+			}
+
+			{
+				DMibTestPath("To Guest");
+
+				TCFuture<CThroughput> MeasureFuture =
+					(
+						g_Dispatch(BlockingActorCheckout) / [ListenFile = ForwardListen.m_File]() -> CThroughput
+						{
+							return fg_MeasureSendToAccepted(ListenFile, c_nBytes, 60000);
+						}
+					)
+					.f_Call()
+				;
+
+				CStr Script
+					= "/usr/bin/perl -e '{} my $N = 0; my $R; $N += length($R) while $N < {} && sysread($S, $R, 1048576); syswrite($S, \"DONE=$N\"); close($S); print \"READ=$N\\n\";'"_f
+					<< ConnectUnix
+					<< c_nBytes
+				;
+				auto Result = co_await fg_RunGuestSSH(CallbackActor, Target, Password, Script, {}, 120.0).f_Wrap();
+				CThroughput Throughput = co_await fg_Move(MeasureFuture);
+
+				DMibConOut("Throughput [guest forwarder, host to guest]: {}\n", Throughput.f_Format());
+				DMibExpect(Result ? CStr(Result->m_Output.f_Trim()) : Result.f_GetExceptionStr(), ==, CStr("READ={}"_f << c_nBytes));
+				DMibExpect(Throughput.m_Error, ==, "");
+			}
+
+			{
+				DMibTestPath("Guest Close Closes The Host End");
+
+				TCFuture<int> EndedFuture =
+					(
+						g_Dispatch(BlockingActorCheckout) / [ListenFile = ForwardListen.m_File]() -> int
+						{
+							int File = fg_AcceptUntilPeerEnds(ListenFile, 60000);
+							if (File < 0)
+								return -1;
+
+							bool bClosed = fg_WaitForPeerClose(File, 30000);
+							if (close(File) != 0)
+								DMibConErrOut("Failed to close a test connection: {}\n", strerror(errno));
+
+							return bClosed ? 1 : 0;
+						}
+					)
+					.f_Call()
+				;
+
+				CStr Script = "/usr/bin/perl -e '{} syswrite($S, \"end\"); close($S); print \"SENT\\n\";'"_f << ConnectUnix;
+				auto Result = co_await fg_RunGuestSSH(CallbackActor, Target, Password, Script, {}, 60.0).f_Wrap();
+
+				DMibExpect(Result ? CStr(Result->m_Output.f_Trim()) : Result.f_GetExceptionStr(), ==, "SENT");
+				DMibExpect(co_await fg_Move(EndedFuture), ==, 1);
+			}
+
+			{
+				DMibTestPath("Host Close Closes The Guest End");
+
+				TCFuture<umint> AcceptFuture =
+					(
+						g_Dispatch(BlockingActorCheckout) / [ListenFile = ForwardListen.m_File]() -> umint
+						{
+							TCVector<int> Files = fg_AcceptConnections(ListenFile, 1, 60000);
+							for (int File : Files)
+							{
+								if (close(File) != 0)
+									DMibConErrOut("Failed to close a test connection: {}\n", strerror(errno));
+							}
+
+							return Files.f_GetLen();
+						}
+					)
+					.f_Call()
+				;
+
+				CStr Script = "/usr/bin/perl -e '{} my $B; 1 while sysread($S, $B, 100); print \"ENDED\\n\";'"_f << ConnectUnix;
+				auto Result = co_await fg_RunGuestSSH(CallbackActor, Target, Password, Script, {}, 60.0).f_Wrap();
+
+				DMibExpect(co_await fg_Move(AcceptFuture), ==, 1u);
+				DMibExpect(Result ? CStr(Result->m_Output.f_Trim()) : Result.f_GetExceptionStr(), ==, "ENDED");
+			}
+
+			auto StopResult = co_await fg_RunGuestSSH(CallbackActor, Target, Password, "touch /tmp/mibfwd/Forward.sock.stop", {}, 60.0).f_Wrap();
+			DMibExpect(StopResult ? CStr() : StopResult.f_GetExceptionStr(), ==, "");
+		}
+
+		{
+			DMibTestPath("Unforwarded Port");
+
+			auto Result = co_await fg_RunGuestSSH(CallbackActor, Target, Password, fConnectScript(c_ForwardedPort + 1), {}, 60.0).f_Wrap();
+			DMibAssert(Result ? CStr() : Result.f_GetExceptionStr(), ==, "");
+			DMibExpect(Result->m_ExitCode, !=, 0u);
+			DMibExpect(Result->m_Output.f_Find("REPLY="), <, 0);
+		}
+
+		{
+			DMibTestPath("Virtio Socket Forward Connection Limit");
+
+			auto BlockingActorCheckout = fg_BlockingActor();
+			TCFuture<TCVector<int>> AcceptFuture =
+				(
+					g_Dispatch(BlockingActorCheckout) / [ListenFile = ForwardListen.m_File]() -> TCVector<int>
+					{
+						return fg_AcceptConnections(ListenFile, c_MaxForwardConnections + 1, 15000);
+					}
+				)
+				.f_Call()
+			;
+
+			// Keep the Perl loop braces in literal strings so the format parser leaves them alone.
+			CStr Command
+				= CStr("/usr/bin/perl -e 'use Socket; my @Sockets; for my $Index (1..")
+				+ CStr("{}) "_f << (c_MaxForwardConnections + 2))
+				+ "{ socket(my $S, 40, SOCK_STREAM, 0) or die \"socket: $!\\n\";"
+				+ CStr(" push @Sockets, $S if connect($S, pack(\"CCSLL\", 12, 40, 0, {}, 2)); "_f << c_ForwardedPort)
+				+ "} print \"CONNECTED=\" . scalar(@Sockets) . \"\\n\";'"
+			;
+
+			auto Result = co_await fg_RunGuestSSH(CallbackActor, Target, Password, Command, {}, 60.0).f_Wrap();
+			TCVector<int> Accepted = co_await fg_Move(AcceptFuture);
+			for (int File : Accepted)
+			{
+				if (close(File) != 0)
+					DMibConErrOut("Failed to close a test connection: {}\n", strerror(errno));
+			}
+
+			DMibAssert(Result ? CStr() : Result.f_GetExceptionStr(), ==, "");
+			DMibExpect(CStr(Result->m_Output.f_Trim()), ==, CStr("CONNECTED={}"_f << c_MaxForwardConnections));
+			DMibExpect(Accepted.f_GetLen(), ==, umint(c_MaxForwardConnections));
+
+			// Make up to ten ping attempts to give a forwarding slot time to become available. Only ping when the expected number of connections was
+			// accepted, because a queued excess connection could be accepted ahead of the ping.
+			CStr Reply;
+			for (umint Attempt = 0; Attempt < 10 && Reply != "REPLY=pong:ping" && Accepted.f_GetLen() == c_MaxForwardConnections; ++Attempt)
+			{
+				if (Attempt)
+					co_await fg_Timeout(1.0);
+
+				TCFuture<CStr> AnswerFuture =
+					(
+						g_Dispatch(BlockingActorCheckout) / [ListenFile = ForwardListen.m_File]() -> CStr
+						{
+							return fg_AnswerOneConnection(ListenFile, 10000);
+						}
+					)
+					.f_Call()
+				;
+
+				auto ConnectResult = co_await fg_RunGuestSSH(CallbackActor, Target, Password, fConnectScript(c_ForwardedPort), {}, 60.0).f_Wrap();
+				co_await fg_Move(AnswerFuture);
+				if (ConnectResult)
+					Reply = ConnectResult->m_Output.f_Trim();
+			}
+
+			DMibExpect(Reply, ==, "REPLY=pong:ping");
+		}
+
+		{
+			DMibTestPath("Guest Does Not Reach Host");
+
+			CStr Command = "nc -z -G 5 -w 5 {} {}; echo MibConnect=$?"_f << GatewayAddress << HostListen.m_Port;
+			CStr OtherHostAddress = fg_GetOtherHostAddress(GuestAddress);
+			if (!OtherHostAddress.f_IsEmpty())
+				Command += "; nc -z -G 5 -w 5 {} {}; echo MibConnectOther=$?"_f << OtherHostAddress << HostListen.m_Port;
+
+			auto Result = co_await fg_RunGuestSSH(CallbackActor, Target, Password, Command, {}, 60.0).f_Wrap();
+			DMibAssert(Result ? CStr() : Result.f_GetExceptionStr(), ==, "");
+
+			DMibExpect(Result->m_Output.f_Find("MibConnect="), >=, 0);
+			DMibExpect(Result->m_Output.f_Find("MibConnect=0"), <, 0);
+			if (!OtherHostAddress.f_IsEmpty())
+			{
+				DMibExpect(Result->m_Output.f_Find("MibConnectOther="), >=, 0);
+				DMibExpect(Result->m_Output.f_Find("MibConnectOther=0"), <, 0);
+			}
+		}
+
+		{
+			DMibTestPath("Guest Reaches Internet");
+
+			auto Result = co_await fg_RunGuestSSH
+				(
+					CallbackActor
+					, Target
+					, Password
+					, "dscacheutil -q host -a name www.apple.com | grep -c ip_address; curl -sS -m 30 -o /dev/null -w 'MibHTTP=%{http_code}\\n' https://www.apple.com"
+					, {}
+					, 90.0
+				)
+				.f_Wrap()
+			;
+			DMibAssert(Result ? CStr() : Result.f_GetExceptionStr(), ==, "");
+
+			CStr Output = Result->m_Output;
+			CStr ResolvedCount = Output.f_Left(Output.f_FindChar('\n'));
+			DMibExpect(ResolvedCount.f_ToInt(int32(0)), >, 0);
+			DMibExpectTrue(Output.f_Find("MibHTTP=2") >= 0 || Output.f_Find("MibHTTP=3") >= 0);
+		}
+
+		{
+			DMibTestPath("Guest Close Closes The Host End");
+
+			auto BlockingActorCheckout = fg_BlockingActor();
+			TCFuture<int> EndedFuture =
+				(
+					g_Dispatch(BlockingActorCheckout) / [ListenFile = ForwardListen.m_File]() -> int
+					{
+						return fg_AcceptUntilPeerEnds(ListenFile, 60000);
+					}
+				)
+				.f_Call()
+			;
+
+			CStr EndScript = "/usr/bin/perl -e 'use Socket; socket(my $S, 40, SOCK_STREAM, 0) or die \"socket: $!\\n\";"
+				" connect($S, pack(\"CCSLL\", 12, 40, 0, {}, 2)) or die \"connect: $!\\n\";"
+				" syswrite($S, \"end\"); close($S); print \"SENT\\n\";'"_f
+				<< c_ForwardedPort
+			;
+
+			auto SendResult = co_await fg_RunGuestSSH(CallbackActor, Target, Password, EndScript, {}, 60.0).f_Wrap();
+			int EndedFile = co_await fg_Move(EndedFuture);
+			auto CloseEndedFile = g_OnScopeExit / [&]
+				{
+					if (EndedFile >= 0 && close(EndedFile) != 0)
+						DMibConErrOut("Failed to close a test connection: {}\n", strerror(errno));
+				}
+			;
+
+			DMibAssert(SendResult ? CStr() : SendResult.f_GetExceptionStr(), ==, "");
+			DMibExpect(CStr(SendResult->m_Output.f_Trim()), ==, "SENT");
+			DMibAssert(EndedFile, >=, 0);
+
+			bool bEndedClosed = co_await
+				(
+					g_Dispatch(BlockingActorCheckout) / [EndedFile]() -> bool
+					{
+						return fg_WaitForPeerClose(EndedFile, 30000);
+					}
+				)
+			;
+			DMibExpectTrue(bEndedClosed);
+		}
+
+		{
+			DMibTestPath("Guest Shutdown");
+
+			// Keep the connection open into guest shutdown to check that the host end closes without an explicit disconnect from the guest process.
+			auto BlockingActorCheckout = fg_BlockingActor();
+			TCFuture<TCVector<int>> HeldFuture =
+				(
+					g_Dispatch(BlockingActorCheckout) / [ListenFile = ForwardListen.m_File]() -> TCVector<int>
+					{
+						return fg_AcceptConnections(ListenFile, 1, 60000);
+					}
+				)
+				.f_Call()
+			;
+
+			CStr HoldScript = "nohup /usr/bin/perl -e 'use Socket; socket(my $S, 40, SOCK_STREAM, 0) or die; connect($S, pack(\"CCSLL\", 12, 40, 0, {}, 2)) or die;"
+				" syswrite($S, \"hold\"); sleep 600;' >/dev/null 2>&1 & echo MibHolding"_f
+				<< c_ForwardedPort
+			;
+
+			auto SendResult = co_await fg_RunGuestSSH(CallbackActor, Target, Password, HoldScript, {}, 60.0).f_Wrap();
+			TCVector<int> HeldFiles = co_await fg_Move(HeldFuture);
+			int HeldFile = HeldFiles.f_IsEmpty() ? -1 : HeldFiles[0];
+			auto CloseHeldFile = g_OnScopeExit / [&]
+				{
+					if (HeldFile >= 0 && close(HeldFile) != 0)
+						DMibConErrOut("Failed to close a test connection: {}\n", strerror(errno));
+				}
+			;
+
+			DMibAssert(SendResult ? CStr() : SendResult.f_GetExceptionStr(), ==, "");
+			DMibExpect(CStr(SendResult->m_Output.f_Trim()), ==, "MibHolding");
+			DMibAssert(HeldFile, >=, 0);
+
+			CStrIO PasswordInput;
+			PasswordInput += Password;
+			PasswordInput += "\n";
+
+			auto ShutdownResult = co_await fg_RunGuestSSH
+				(
+					CallbackActor
+					, Target
+					, Password
+					, "sudo -S -p '' sh -c '(sleep 2; shutdown -h now) </dev/null >/dev/null 2>&1 &'; echo MibShutdown=$?"
+					, fg_Move(PasswordInput)
+					, 60.0
+				)
+				.f_Wrap()
+			;
+			DMibAssert(ShutdownResult ? CStr() : ShutdownResult.f_GetExceptionStr(), ==, "");
+			DMibExpect(CStr(ShutdownResult->m_Output.f_Trim()), ==, "MibShutdown=0");
+
+			bool bStopped = co_await Machine(&CVirtualMachineActor::f_WaitForStop, 180.0 * NMib::NTest::gc_TimeoutMultiplier).f_Timeout
+				(
+					240.0 * NMib::NTest::gc_TimeoutMultiplier
+					, "Timed out waiting for the guest to shut down"
+				)
+			;
+			DMibAssertTrue(bStopped);
+
+			// Guest shutdown clears the reported address as soon as the actor observes it. Network and socket teardown can still be in progress.
+			CStr StoppedGuestAddress = co_await Machine(&CVirtualMachineActor::f_GetGuestAddress).f_Timeout(g_Timeout, "Timed out getting the guest address");
+			DMibExpect(StoppedGuestAddress, ==, "");
+
+			bool bHeldClosed = co_await
+				(
+					g_Dispatch(BlockingActorCheckout) / [HeldFile]() -> bool
+					{
+						return fg_WaitForPeerClose(HeldFile, 30000);
+					}
+				)
+			;
+			DMibExpectTrue(bHeldClosed);
+		}
+#endif
 
 		co_return {};
 	};
