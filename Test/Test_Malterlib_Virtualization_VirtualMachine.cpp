@@ -2334,17 +2334,21 @@ void CVirtualization_VirtualMachine_Tests::f_DoTests()
 			DMibAssert(ShutdownResult ? CStr() : ShutdownResult.f_GetExceptionStr(), ==, "");
 			DMibExpect(CStr(ShutdownResult->m_Output.f_Trim()), ==, "MibShutdown=0");
 
-			bool bStopped = co_await Machine(&CVirtualMachineActor::f_WaitForStop, 180.0 * NMib::NTest::gc_TimeoutMultiplier).f_Timeout
-				(
-					240.0 * NMib::NTest::gc_TimeoutMultiplier
-					, "Timed out waiting for the guest to shut down"
-				)
-			;
-			DMibAssertTrue(bStopped);
+			// Guest shutdown clears the reported address as soon as an address call observes it. Network and socket teardown can still be in progress.
+			bool bAddressCleared = false;
+			for (fp64 Waited = 0.0; Waited < 180.0 * NMib::NTest::gc_TimeoutMultiplier; Waited += 0.5)
+			{
+				CStr StoppedGuestAddress = co_await Machine(&CVirtualMachineActor::f_GetGuestAddress).f_Timeout(g_Timeout, "Timed out getting the guest address");
+				bAddressCleared = StoppedGuestAddress.f_IsEmpty();
+				if (bAddressCleared)
+					break;
 
-			// Guest shutdown clears the reported address as soon as the actor observes it. Network and socket teardown can still be in progress.
-			CStr StoppedGuestAddress = co_await Machine(&CVirtualMachineActor::f_GetGuestAddress).f_Timeout(g_Timeout, "Timed out getting the guest address");
-			DMibExpect(StoppedGuestAddress, ==, "");
+				co_await fg_Timeout(0.5);
+			}
+			DMibAssertTrue(bAddressCleared);
+
+			bool bStopped = co_await Machine(&CVirtualMachineActor::f_WaitForStop, 0.0).f_Timeout(g_Timeout, "Timed out waiting for the guest to shut down");
+			DMibAssertTrue(bStopped);
 
 			bool bHeldClosed = co_await
 				(

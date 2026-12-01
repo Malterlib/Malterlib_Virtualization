@@ -1224,6 +1224,10 @@ namespace NMib::NVirtualization
 				mp_State = EVirtualMachineState_Failed;
 			else
 				mp_State = EVirtualMachineState_Running;
+
+			// The guest can stop between the failed request and the read of its state, and a later state update leaves a stopped machine alone.
+			if (mp_State != EVirtualMachineState_Running)
+				co_await fp_ReleaseHostResources();
 		}
 
 		mp_ForceStopResultWaiters.f_Release(Result);
@@ -1246,9 +1250,11 @@ namespace NMib::NVirtualization
 		co_return EVirtualMachineCapability_SharedFolders | EVirtualMachineCapability_MacOSGuests;
 	}
 
-	// Returns the reserved guest address, or an empty string if the machine has no isolated network.
+	// Returns the reserved guest address, or an empty string if the machine has no isolated network or has stopped.
 	NConcurrency::TCFuture<NStr::CStr> CVirtualMachineActor_MacOS::f_GetGuestAddress()
 	{
+		fp_UpdateStateFromMachine();
+
 		co_return mp_HostResources.m_GuestAddress;
 	}
 
@@ -1546,7 +1552,8 @@ namespace NMib::NVirtualization
 		return State;
 	}
 
-	// The guest can shut down or Virtualization.framework can stop it with an error without notifying the actor.
+	// The guest can shut down or Virtualization.framework can stop it with an error without notifying the actor. The headless backend installs no
+	// machine delegate, so the host resources of a guest that stops on its own are released when a state, lifecycle or address call notices it.
 	void CVirtualMachineActor_MacOS::fp_UpdateStateFromMachine()
 	{
 		if (mp_State != EVirtualMachineState_Running || !mp_pVirtualMachine)

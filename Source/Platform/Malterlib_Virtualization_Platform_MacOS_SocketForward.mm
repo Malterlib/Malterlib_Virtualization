@@ -168,6 +168,8 @@ namespace NMib::NVirtualization::NPrivate
 	constexpr fp64 gc_ForwardCloseLingerSeconds = 10.0;
 
 	// Complete each delivery after the other socket sends it, so a peer that stops reading applies backpressure to the sender.
+	// Sends have no deadline: a peer that stops reading also holds the other socket's close until it reads or closes. The host side keeps reading,
+	// and a guest can hold its connection's slot as long by keeping the connection open.
 	// After either side closes, give queued sends on the other socket up to gc_ForwardCloseLingerSeconds to drain.
 	// Distributed actor connections close both directions together, so the forwarder closes both directions even when a peer ends only its write side.
 	struct CForwardedConnection : public NConcurrency::CActor
@@ -179,15 +181,25 @@ namespace NMib::NVirtualization::NPrivate
 		static constexpr NConcurrency::EPriority mc_Priority = NNetwork::CAsyncSocketActor::mc_Priority;
 
 	private:
+		struct CPendingSend
+		{
+			NContainer::CSharedByteVector m_Data;
+			NConcurrency::TCPromise<void> m_Sent;
+			umint m_iTo = 0;
+		};
+
 		auto fp_Callbacks(umint _iFrom) -> NNetwork::CAsyncSocketCallbacks;
 		void fp_SetClosed();
 		void fp_DeliveryQueued();
+		void fp_SendPending();
 
 		NConcurrency::TCActorInterface<NNetwork::CAsyncSocketActor> mp_Sockets[2];
-		NContainer::TCVector<NConcurrency::TCPromise<void>> mp_ReadyWaiters;  // Deliveries wait until both sockets are accepted or close begins.
+		NContainer::TCVector<CPendingSend> mp_PendingSends;                   // Deliveries in arrival order that wait until both sockets are accepted or close begins.
 		NContainer::TCVector<NConcurrency::TCPromise<void>> mp_QueuedWaiters; // Close waits here until each pending delivery queues its send or returns without sending.
+		NContainer::TCVector<NConcurrency::TCPromise<void>> mp_CloseWaiters;  // A close that finishes while another runs waits here until the last one finishes.
 		NConcurrency::TCPromiseFuturePair<void> mp_Closed;
 		umint mp_nQueuingDeliveries = 0;                                      // Counts deliveries that still need to queue a send.
+		umint mp_nCloses = 0;                                                 // Counts the calls to f_Close that have not finished closing their sockets.
 		bool mp_bReady = false;
 		bool mp_bClosing = false;
 	};
@@ -293,9 +305,7 @@ namespace NMib::NVirtualization::NPrivate
 		mp_Sockets[1] = co_await _ConnectionB.f_Accept(fp_Callbacks(1));
 
 		mp_bReady = true;
-		auto ReadyWaiters = fg_Move(mp_ReadyWaiters);
-		for (auto &Waiter : ReadyWaiters)
-			Waiter.f_SetResult();
+		fp_SendPending();
 
 		if (!mp_bClosing)
 			co_await fg_Move(mp_Closed.m_Future);
@@ -320,20 +330,25 @@ namespace NMib::NVirtualization::NPrivate
 					}
 				;
 
+				NConcurrency::TCFuture<void> SendFuture;
 				if (!mp_bReady && !mp_bClosing)
 				{
-					NConcurrency::TCPromiseFuturePair<void> Ready;
-					mp_ReadyWaiters.f_Insert(fg_Move(Ready.m_Promise));
-					co_await fg_Move(Ready.m_Future);
+					// fp_SendPending queues these sends in arrival order before a later delivery can send, and counts them as queued.
+					NConcurrency::TCPromiseFuturePair<void> Sent;
+					mp_PendingSends.f_Insert(CPendingSend{.m_Data = fg_Move(_Data), .m_Sent = fg_Move(Sent.m_Promise), .m_iTo = _iFrom ^ 1});
+					DeliveryQueued.f_Clear();
+					SendFuture = fg_Move(Sent.m_Future);
 				}
+				else
+				{
+					auto &To = mp_Sockets[_iFrom ^ 1];
+					if (!To)
+						co_return {};
 
-				auto &To = mp_Sockets[_iFrom ^ 1];
-				if (!To)
-					co_return {};
-
-				auto SendFuture = To(&NNetwork::CAsyncSocketActor::f_SendData, fg_Move(_Data), uint32(0)).f_Call();
-				DeliveryQueued.f_Clear();
-				fp_DeliveryQueued();
+					SendFuture = To(&NNetwork::CAsyncSocketActor::f_SendData, fg_Move(_Data), uint32(0)).f_Call();
+					DeliveryQueued.f_Clear();
+					fp_DeliveryQueued();
+				}
 
 				auto SendResult = co_await fg_Move(SendFuture).f_Wrap();
 				if (!SendResult)
@@ -363,6 +378,23 @@ namespace NMib::NVirtualization::NPrivate
 			Waiter.f_SetResult();
 	}
 
+	// Queues the sends of the pending deliveries in arrival order. A delivery whose destination socket is absent completes without sending.
+	void CForwardedConnection::fp_SendPending()
+	{
+		auto PendingSends = fg_Move(mp_PendingSends);
+		for (auto &Pending : PendingSends)
+		{
+			auto &To = mp_Sockets[Pending.m_iTo];
+			if (To)
+				To(&NNetwork::CAsyncSocketActor::f_SendData, fg_Move(Pending.m_Data), uint32(0)).f_Call() > fg_Move(Pending.m_Sent);
+			else
+				Pending.m_Sent.f_SetResult();
+		}
+
+		for (umint iPending = 0; iPending < PendingSends.f_GetLen(); ++iPending)
+			fp_DeliveryQueued();
+	}
+
 	void CForwardedConnection::fp_SetClosed()
 	{
 		if (!mp_Closed.m_Promise.f_IsSet())
@@ -370,15 +402,14 @@ namespace NMib::NVirtualization::NPrivate
 	}
 
 	// Drains queued sends for up to gc_ForwardCloseLingerSeconds and releases the callbacks that retain the actor.
-	// If f_Run accepts a socket after close begins, f_Run must close it before returning.
+	// If f_Run accepts a socket after close begins, f_Run must close it before returning. Overlapping calls each close the sockets present when
+	// they start, and all of them return only after every close has finished, so a teardown that closes the connection waits for an earlier close.
 	NConcurrency::TCFuture<void> CForwardedConnection::f_Close()
 	{
+		++mp_nCloses;
 		mp_bClosing = true;
 		fp_SetClosed();
-
-		auto ReadyWaiters = fg_Move(mp_ReadyWaiters);
-		for (auto &Waiter : ReadyWaiters)
-			Waiter.f_SetResult();
+		fp_SendPending();
 
 		if (mp_nQueuingDeliveries)
 		{
@@ -409,6 +440,19 @@ namespace NMib::NVirtualization::NPrivate
 			if (!CloseResult)
 				DMibLogWithCategory(Malterlib/Virtualization, Debug, "Closing a forwarded connection: {}", CloseResult.f_GetExceptionStr());
 		}
+
+		if (--mp_nCloses)
+		{
+			NConcurrency::TCPromiseFuturePair<void> Closed;
+			mp_CloseWaiters.f_Insert(fg_Move(Closed.m_Promise));
+			co_await fg_Move(Closed.m_Future);
+
+			co_return {};
+		}
+
+		auto CloseWaiters = fg_Move(mp_CloseWaiters);
+		for (auto &Waiter : CloseWaiters)
+			Waiter.f_SetResult();
 
 		co_return {};
 	}

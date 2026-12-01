@@ -24,14 +24,6 @@ namespace NMib::NVirtualization::NPrivate
 {
 	using namespace NMib::NStr;
 	using namespace NMib::NContainer;
-
-	namespace
-	{
-		CStr fg_FormatIPv4(uint32 _Address)
-		{
-			return "{}.{}.{}.{}"_f << (_Address >> 24) << ((_Address >> 16) & 0xFF) << ((_Address >> 8) & 0xFF) << (_Address & 0xFF);
-		}
-	}
 }
 
 #if defined(MAC_OS_VERSION_26_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= MAC_OS_VERSION_26_0
@@ -40,6 +32,11 @@ namespace NMib::NVirtualization::NPrivate
 {
 	namespace
 	{
+		CStr fg_FormatIPv4(uint32 _Address)
+		{
+			return "{}.{}.{}.{}"_f << (_Address >> 24) << ((_Address >> 16) & 0xFF) << ((_Address >> 8) & 0xFF) << (_Address & 0xFF);
+		}
+
 		using CHostNetwork = CIsolatedNetworkFilter::CHostNetwork;
 
 		constexpr uint32 gc_SubnetMask = CIsolatedNetworkFilter::mc_SubnetMask;
@@ -71,7 +68,8 @@ namespace NMib::NVirtualization::NPrivate
 			{
 				Networks.f_Insert(CHostNetwork{.m_Address = fg_ToHostOrder(Address.m_Address), .m_Mask = fg_ToHostOrder(Address.m_Mask)});
 
-				// The peer is directly attached regardless of the interface mask.
+				// The peer is directly attached regardless of the interface mask. The mask of a point-to-point interface still blocks its whole
+				// prefix, which a tunnel only routes to; blocking such routed addresses too is accepted.
 				if (Address.m_bPointToPoint)
 					Networks.f_Insert(CHostNetwork{.m_Address = fg_ToHostOrder(Address.m_PeerAddress), .m_Mask = 0xFFFFFFFF});
 			}
@@ -268,6 +266,9 @@ namespace NMib::NVirtualization::NPrivate
 				++nPackets;
 			}
 
+			// The filter uses the host networks of the last refresh: a network the host joins is blocked once its address notification is handled, or
+			// at the next periodic refresh if the routing socket dropped the notification. Private and special-purpose ranges are always blocked.
+			// The filter doesn't look up the host route of each packet, so a globally routable network the host has just joined is reachable until then.
 			int nAllowed = 0;
 			fp64 Now = mp_Clock.f_GetTime();
 			for (int iPacket = 0; iPacket < nPackets; ++iPacket)
