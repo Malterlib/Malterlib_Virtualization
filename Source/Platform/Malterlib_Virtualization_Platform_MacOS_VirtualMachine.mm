@@ -1040,6 +1040,8 @@ namespace NMib::NVirtualization
 			if (mp_nStopsInFlight == 0)
 				break;
 
+			// A stop that arrives while this start waits can join the pending stop and return before this start boots the machine, so callers
+			// must not overlap starts and stops of one machine.
 			co_await mp_NoStopsInFlightWaiters.f_Wait();
 		}
 
