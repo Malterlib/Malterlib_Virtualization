@@ -1829,6 +1829,8 @@ namespace NMib::NVirtualization
 		struct CBundleResult
 		{
 			VZVirtualMachineConfiguration *m_pConfiguration = nullptr;
+			NSData *m_pHardwareModelData = nullptr;
+			NStr::CStr m_HardwareModelPath;
 			NStr::CStr m_Error;
 			CIncompleteBundle m_Incomplete;
 		};
@@ -1855,10 +1857,16 @@ namespace NMib::NVirtualization
 							CStr ResourceMinimumsPath = BundleDirectory / "ResourceMinimums";
 
 							// Replacing an existing machine's identity would invalidate its auxiliary storage and disk.
+							bool bHasHardwareModel = [[NSFileManager defaultManager] fileExistsAtPath: fg_ToNSString(HardwareModelPath)];
 							for (auto &Path : {HardwareModelPath, MachineIdentifierPath, AuxiliaryStoragePath, DiskPath, ResourceMinimumsPath})
 							{
-								if ([[NSFileManager defaultManager] fileExistsAtPath: fg_ToNSString(Path)])
-									return {.m_Error = "The bundle already contains {}"_f << Path};
+								if (![[NSFileManager defaultManager] fileExistsAtPath: fg_ToNSString(Path)])
+									continue;
+
+								if (!bHasHardwareModel)
+									return {.m_Error = "The bundle contains {} of an image creation that is running or didn't finish"_f << Path};
+
+								return {.m_Error = "The bundle already contains {}"_f << Path};
 							}
 
 							CIncompleteBundle Incomplete;
@@ -1873,15 +1881,10 @@ namespace NMib::NVirtualization
 							if (!bDirectoryExisted)
 								CreatedFiles.m_Directory = BundleDirectory;
 
-							// Create HardwareModel exclusively before other files so concurrent creations cannot claim the same bundle.
-							CStr WriteError = fg_CreateNewFile(HardwareModelPath, pRequirements.hardwareModel.dataRepresentation, 0);
-							if (!WriteError.f_IsEmpty())
-								return {.m_Error = WriteError};
-
-							CreatedFiles.m_Files.f_Insert(HardwareModelPath);
-
+							// Create MachineIdentifier exclusively before other files so concurrent creations cannot claim the same bundle. HardwareModel is
+							// written only once the installation succeeds, so starts refuse a bundle whose installation was interrupted, as by a host restart.
 							VZMacMachineIdentifier *pMachineIdentifier = [[VZMacMachineIdentifier alloc] init];
-							WriteError = fg_CreateNewFile(MachineIdentifierPath, pMachineIdentifier.dataRepresentation, 0);
+							CStr WriteError = fg_CreateNewFile(MachineIdentifierPath, pMachineIdentifier.dataRepresentation, 0);
 							if (!WriteError.f_IsEmpty())
 								return {.m_Error = WriteError};
 
@@ -1968,7 +1971,14 @@ namespace NMib::NVirtualization
 							if (![pConfiguration validateWithError: &pError])
 								return {.m_Error = "Invalid install configuration: {}"_f << fg_FromNSString([pError localizedDescription])};
 
-							return {.m_pConfiguration = pConfiguration, .m_Incomplete = fg_Move(Incomplete)};
+							return
+								{
+									.m_pConfiguration = pConfiguration
+									, .m_pHardwareModelData = pRequirements.hardwareModel.dataRepresentation
+									, .m_HardwareModelPath = HardwareModelPath
+									, .m_Incomplete = fg_Move(Incomplete)
+								}
+							;
 						}
 					}
 				)
@@ -1979,6 +1989,8 @@ namespace NMib::NVirtualization
 			co_return DMibErrorInstance(BundleResult.m_Error);
 
 		VZVirtualMachineConfiguration *pConfiguration = BundleResult.m_pConfiguration;
+		NSData *pHardwareModelData = BundleResult.m_pHardwareModelData;
+		CStr HardwareModelPath = BundleResult.m_HardwareModelPath;
 
 		dispatch_queue_t pQueue = dispatch_queue_create("com.malterlib.virtualization.install", DISPATCH_QUEUE_SERIAL);
 
@@ -2004,6 +2016,8 @@ namespace NMib::NVirtualization
 						fg_SystemThreadInit();
 
 						pInstallation->m_pVirtualMachine = [[VZVirtualMachine alloc] initWithConfiguration: pConfiguration queue: pQueue];
+						// The restore image must stay in place until the creation finishes: the installer raises an exception for a URL that no longer
+						// refers to a file.
 						pInstallation->m_pInstaller = [[VZMacOSInstaller alloc] initWithVirtualMachine: pInstallation->m_pVirtualMachine restoreImageURL: pRestoreImageURL];
 
 						[
@@ -2021,8 +2035,14 @@ namespace NMib::NVirtualization
 								}
 								else
 								{
-									pInstallation->m_bInstalled = true;
-									Promise.m_Value.f_SetResult();
+									CStr WriteError = fg_CreateNewFile(HardwareModelPath, pHardwareModelData, 0);
+									if (!WriteError.f_IsEmpty())
+										Promise.m_Value.f_SetException(DMibErrorInstance(WriteError).f_ExceptionPointer());
+									else
+									{
+										pInstallation->m_bInstalled = true;
+										Promise.m_Value.f_SetResult();
+									}
 								}
 
 								dispatch_group_leave(pInstallGroup);

@@ -1295,6 +1295,27 @@ void CVirtualization_VirtualMachine_Tests::f_DoTests()
 			DMibExpect(Result.f_GetExceptionStr().f_Find("is too large"), >=, 0);
 		}
 
+		// The bundle checks run after the restore image loads, which needs a real restore image.
+		CStr RestoreImage = fg_GetSys()->f_GetEnvironmentVariable("MalterlibTestMacOSProvisioningRestoreImage");
+		if (RestoreImage.f_IsEmpty())
+			co_return {};
+
+		{
+			DMibTestPath("Interrupted Creation Is Reported");
+
+			// Image creation writes HardwareModel last, so an interrupted creation leaves the other files without it.
+			CFile::fs_CreateDirectory(BundleDirectory);
+			CFile::fs_WriteStringToFile(BundleDirectory / "MachineIdentifier", "Interrupted", false);
+
+			CMacOSVMImageCreateParams Params;
+			Params.m_BundleDirectory = BundleDirectory;
+			Params.m_RestoreImagePath = RestoreImage;
+
+			auto Result = co_await fg_CreateMacOSVMImage(fg_Move(Params)).f_Timeout(g_Timeout, "Timed out creating the image").f_Wrap();
+			DMibExpect(Result.f_GetExceptionStr().f_Find("of an image creation that is running or didn't finish"), >=, 0);
+			DMibExpect(CFile::fs_ReadStringFromFile(BundleDirectory / "MachineIdentifier"), ==, "Interrupted");
+		}
+
 		co_return {};
 	};
 
